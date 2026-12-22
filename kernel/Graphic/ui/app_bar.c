@@ -11,9 +11,7 @@
 #define SCALE 1
 #define CHAR_W (8 * SCALE)
 #define CHAR_H (16 * SCALE)
-#define GUI_COLS (1280 / CHAR_W)
-#define GUI_ROWS (1280 / CHAR_H)
 
 void appbar_init(Canvas *cv, int x, int y, int w, int h, uint32_t color) {
-    
+    draw_rectangle(cv, x, y, w, h, color);
 }

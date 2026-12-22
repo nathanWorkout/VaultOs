@@ -6,33 +6,35 @@ title: Entry
 # Entry
 
 ## Rôle
-Point d'entrée du kernel : initialise les segments, met en place la stack kernel, puis transfère l'exécution vers le code C.
+Point d'entrée du kernel : active SSE, met en place la stack kernel, puis transfère l'exécution vers le code C.
 
 ## Fichier source
 - `entry.asm`
 
 ## Fonctionnement
 
+### SSE
+SSE est activé au démarrage : dans `cr0`, l'émulation FPU est coupée (bit `EM`) et le bit `MP` est mis à 1. Dans `cr4`, les bits 9 (`OSFXSR`, autorise `FXSAVE`/`FXRSTOR` et SSE) et 10 (`OSXMMEXCPT`, active les exceptions `#XF`) sont mis à 1.
+
 ### Segments
-Les registres de segment sont configurés manuellement au démarrage :
-
-| Registre | Valeur | Raison |
-|----------|--------|--------|
-| `ss`, `ds`, `es` | `0x10` | Segment data du GDT (index 2) |
-| `fs`, `gs` | `0x00` | Non utilisés au démarrage, mis à zéro |
-
-`0x10` correspond à l'entrée data du GDT mise en place par Limine. Sans cette initialisation explicite, les registres de segment pourraient contenir des valeurs héritées du bootloader.
+Seuls `fs` et `gs` sont mis à zéro, ils ne sont pas utilisés en 64 bits. `ss`, `ds` et `es` ne sont pas touchés ici : dans le GDT de Limine, `0x10` est un segment 16 bits, les recharger avec cette valeur serait faux. Ils sont rechargés avec `0x10` par `gdt_init`, une fois le GDT du kernel en place.
 
 ### Stack kernel
-Une stack de **16 Ko** est réservée statiquement en `.bss` :
+Une stack de **64 Ko** est réservée statiquement en `.bss`, précédée d'une page de garde de 4 Ko :
 
 ```nasm
-section .bss
-align 16
+section .bss nobits alloc noexec write align=4096
+
+kernel_stack_guard:
+  resb 4096
+
 kernel_stack_bottom:
-    resb 16384
+  resb 65536
+
 kernel_stack_top:
 ```
+
+La page de garde est démappée par `kmain` : si la stack déborde, le CPU déclenche un page fault au lieu d'écraser silencieusement la mémoire juste en dessous.
 
 `rsp` est pointé sur `kernel_stack_top`, la stack x86 croît vers le bas, donc on part du sommet. Elle est ensuite alignée sur **16 octets** :
 

@@ -23,7 +23,7 @@ Chaque requête est une struct placée dans la section `.requests` via `__attrib
 ```c
 LIMINE_BASE_REVISION(3);
 ```
-Indique à Limine la version du protocole attendue. Si Limine ne supporte pas cette révision, il refuse de booter. Doit être déclarée en premier.
+Indique à Limine la version du protocole attendue. Limine démarre le kernel même s'il ne supporte pas cette révision : c'est `kmain` qui vérifie `LIMINE_BASE_REVISION_SUPPORTED` et arrête le boot si besoin. Doit être déclarée en premier.
 
 ### Memory Map
 Demande la carte mémoire complète de la machine. Utilisée par le **PMM** pour connaître les régions disponibles et éviter d'allouer sur des zones réservées (BIOS, ACPI, kernel, framebuffer...).
@@ -35,10 +35,10 @@ virt = phys + hhdm_request.response->offset;
 ```
 
 ### Kernel Address
-Fournit les adresses de base virtuelle et physique où Limine a chargé le kernel. Utilisé par le VMM pour calculer les conversions `virt / phys` sur les symboles du kernel.
+Fournit les adresses de base virtuelle et physique où Limine a chargé le kernel. Utilisé par le VMM pour calculer les conversions `virt / phys` sur les symboles du kernel, et par le PMM pour réserver la zone physique du kernel.
 
 ### Module
-Demande les modules chargés par Limine aux côtés du kernel. Utilisé pour récupérer le **fond d'écran** (PNG) passé en tant que module Limine.
+Demande les modules chargés par Limine aux côtés du kernel. Déclarée mais pas encore lue : le **fond d'écran** (PNG) n'est pas un module, il est intégré au kernel avec `objcopy` et placé en `.rodata`.
 
 ## Ce qui est appelé ensuite
 Les réponses sont consommées dès `kmain` : [`pmm_init`](../memory/pmm) lit `memmap_request.response`, [`vmm_create_kernel_space`](../memory/vmm) lit `kernel_address_request.response`.

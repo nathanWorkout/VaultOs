@@ -18,6 +18,29 @@ static inline uint64_t kernel_virt_to_phys(uint64_t virt) {
     return virt - virt_base + phys_base;
 }
 
+static int split_huge(uint64_t *entry, uint64_t child_size) {
+    uint64_t e     = *entry;
+    uint64_t base  = e & PAGE_ADDR_MASK & ~(child_size * 512 - 1);
+    uint64_t attrs = (e & 0xFFFULL) | (e & PAGE_NX);
+    uint64_t pat   = e & PAGE_PAT_HUGE;
+
+    if (child_size == PAGE_SIZE) {
+        attrs &= ~PAGE_HUGE;
+        if (pat) attrs |= PAGE_PAT_4K;
+    } else {
+        attrs |= pat;
+    }
+
+    uint64_t table_phys = pmm_alloc_page();
+    if (!table_phys) return -1;
+    uint64_t *t = (uint64_t *)phys_to_virt(table_phys);
+    for (int i = 0; i < 512; i++)
+        t[i] = (base + i * child_size) | attrs;
+
+    *entry = table_phys | PAGE_PRESENT | PAGE_RW | (e & PAGE_USER);
+    return 0;
+}
+
 int vmm_map(address_space_t *space, uint64_t virt, uint64_t phys, uint64_t flags) {
     uint64_t pml4_idx    = PML4_INDEX(virt);
     uint64_t pdp_idx     = PDP_INDEX(virt);
@@ -32,7 +55,7 @@ int vmm_map(address_space_t *space, uint64_t virt, uint64_t phys, uint64_t flags
         memset((void *)phys_to_virt(pdp_phys), 0, PAGE_SIZE);
         *pml4e = pdp_phys | table_flags;
     }
-    pdp_t *pdp = (pdp_t *)phys_to_virt(*pml4e & ~0xFFFULL);
+    pdp_t *pdp = (pdp_t *)phys_to_virt(*pml4e & PAGE_ADDR_MASK);
 
     uint64_t *pdpe = &pdp->entries[pdp_idx];
     if (!(*pdpe & PAGE_PRESENT)) {
@@ -41,7 +64,8 @@ int vmm_map(address_space_t *space, uint64_t virt, uint64_t phys, uint64_t flags
         memset((void *)phys_to_virt(pd_phys), 0, PAGE_SIZE);
         *pdpe = pd_phys | table_flags;
     }
-    pd_t *pd = (pd_t *)phys_to_virt(*pdpe & ~0xFFFULL);
+    if (*pdpe & PAGE_HUGE) { if (split_huge(pdpe, 0x200000)) return -1; }
+    pd_t *pd = (pd_t *)phys_to_virt(*pdpe & PAGE_ADDR_MASK);
 
     uint64_t *pde = &pd->entries[pd_idx];
     if (!(*pde & PAGE_PRESENT)) {
@@ -50,7 +74,8 @@ int vmm_map(address_space_t *space, uint64_t virt, uint64_t phys, uint64_t flags
         memset((void *)phys_to_virt(pt_phys), 0, PAGE_SIZE);
         *pde = pt_phys | table_flags;
     }
-    pt_t *pt = (pt_t *)phys_to_virt(*pde & ~0xFFFULL);
+    if (*pde & PAGE_HUGE)  { if (split_huge(pde, PAGE_SIZE)) return -1; }
+    pt_t *pt = (pt_t *)phys_to_virt(*pde & PAGE_ADDR_MASK);
 
     pt->entries[pt_idx] = phys | flags;
 
@@ -65,7 +90,7 @@ static int table_is_empty(uint64_t *entries, int count)
     return 1;
 }
 
-int vmm_unmap(address_space_t *space, uint64_t virt) {
+int vmm_unmap(address_space_t *space, uint64_t virt, int free_frame) {
     uint64_t pml4_idx = PML4_INDEX(virt);
     uint64_t pdp_idx  = PDP_INDEX(virt);
     uint64_t pd_idx   = PD_INDEX(virt);
@@ -73,36 +98,41 @@ int vmm_unmap(address_space_t *space, uint64_t virt) {
 
     uint64_t *pml4e = &space->pml4t->entries[pml4_idx];
     if (!(*pml4e & PAGE_PRESENT)) return -1;
-    pdp_t *pdp = (pdp_t *)phys_to_virt(*pml4e & ~0xFFFULL);
+    pdp_t *pdp = (pdp_t *)phys_to_virt(*pml4e & PAGE_ADDR_MASK);
 
     uint64_t *pdpe = &pdp->entries[pdp_idx];
     if (!(*pdpe & PAGE_PRESENT)) return -1;
-    pd_t *pd = (pd_t *)phys_to_virt(*pdpe & ~0xFFFULL);
+    if (*pdpe & PAGE_HUGE) { if (split_huge(pdpe, 0x200000)) return -1; }
+    pd_t *pd = (pd_t *)phys_to_virt(*pdpe & PAGE_ADDR_MASK);
 
     uint64_t *pde = &pd->entries[pd_idx];
     if (!(*pde & PAGE_PRESENT)) return -1;
-    pt_t *pt = (pt_t *)phys_to_virt(*pde & ~0xFFFULL);
+    if (*pde & PAGE_HUGE)  { if (split_huge(pde, PAGE_SIZE)) return -1; }
+    pt_t *pt = (pt_t *)phys_to_virt(*pde & PAGE_ADDR_MASK);
 
     uint64_t *pte = &pt->entries[pt_idx];
     if (!(*pte & PAGE_PRESENT)) return -1;
 
-    uint64_t phys = *pte & ~0xFFFULL;
+    uint64_t phys = *pte & PAGE_ADDR_MASK;
     *pte = 0;
     asm volatile("invlpg (%0)" :: "r"(virt) : "memory");
+    if (!free_frame)
+        return 0;
+
     pmm_free_page(phys);
 
     if (table_is_empty(pt->entries, 512)) {
-        uint64_t pt_phys = *pde & ~0xFFFULL;
+        uint64_t pt_phys = *pde & PAGE_ADDR_MASK;
         *pde = 0;
         pmm_free_page(pt_phys);
 
         if (table_is_empty(pd->entries, 512)) {
-            uint64_t pd_phys = *pdpe & ~0xFFFULL;
+            uint64_t pd_phys = *pdpe & PAGE_ADDR_MASK;
             *pdpe = 0;
             pmm_free_page(pd_phys);
 
             if (table_is_empty(pdp->entries, 512)) {
-                uint64_t pdp_phys = *pml4e & ~0xFFFULL;
+                uint64_t pdp_phys = *pml4e & PAGE_ADDR_MASK;
                 *pml4e = 0;
                 pmm_free_page(pdp_phys);
             }
@@ -156,11 +186,6 @@ void enable_wp(void) {
 }
 
 void vmm_apply_nx(address_space_t *space) {
-    // 1 : remapper tout le kernel en RW d'abord
-    for (uint64_t a = (uint64_t)&_text_start; a < (uint64_t)&_bss_end; a += PAGE_SIZE)
-        vmm_map(space, a, kernel_virt_to_phys(a), PAGE_PRESENT | PAGE_RW);
-
-    // 2 : appliquer les permissions spécifiques
     // .text : exécutable, pas d'écriture ni NX
     for (uint64_t a = (uint64_t)&_text_start; a < (uint64_t)&_text_end; a += PAGE_SIZE)
         vmm_map(space, a, kernel_virt_to_phys(a), PAGE_PRESENT);
@@ -190,15 +215,17 @@ int vmm_set_readonly(address_space_t *space, uint64_t virt_addr, uint64_t size) 
 
         uint64_t *pml4e = &space->pml4t->entries[pml4_idx];
         if (!(*pml4e & PAGE_PRESENT)) return -1;
-        pdp_t *pdp = (pdp_t *)phys_to_virt(*pml4e & ~0xFFFULL);
+        pdp_t *pdp = (pdp_t *)phys_to_virt(*pml4e & PAGE_ADDR_MASK);
 
         uint64_t *pdpe = &pdp->entries[pdp_idx];
         if (!(*pdpe & PAGE_PRESENT)) return -1;
-        pd_t *pd = (pd_t *)phys_to_virt(*pdpe & ~0xFFFULL);
+        if (*pdpe & PAGE_HUGE) { if (split_huge(pdpe, 0x200000)) return -1; }
+        pd_t *pd = (pd_t *)phys_to_virt(*pdpe & PAGE_ADDR_MASK);
 
         uint64_t *pde = &pd->entries[pd_idx];
         if (!(*pde & PAGE_PRESENT)) return -1;
-        pt_t *pt = (pt_t *)phys_to_virt(*pde & ~0xFFFULL);
+        if (*pde & PAGE_HUGE)  { if (split_huge(pde, PAGE_SIZE)) return -1; }
+        pt_t *pt = (pt_t *)phys_to_virt(*pde & PAGE_ADDR_MASK);
 
         uint64_t *pte = &pt->entries[pt_idx];
         if (!(*pte & PAGE_PRESENT)) return -1;
@@ -220,6 +247,12 @@ void vmm_map_framebuffer(address_space_t *space, Canvas *cv) {
         vmm_map(space,
                 fb_virt + i * PAGE_SIZE,
                 fb_phys + i * PAGE_SIZE,
-                PAGE_PRESENT | PAGE_RW | PAGE_NX);
+                PAGE_PRESENT | PAGE_RW | PAGE_NX | PAGE_FB_WC);
     }
+}
+
+void pat_init(void) {
+    uint32_t lo = 0x00070406;
+    uint32_t hi = 0x00070105;
+    asm volatile("wrmsr" :: "a"(lo), "d"(hi), "c"(0x277));
 }

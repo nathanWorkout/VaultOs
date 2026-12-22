@@ -93,5 +93,5 @@ typedef struct __attribute__((packed)) {
 } interrupt_frame_t;
 
 void isr_handler(interrupt_frame_t* frame);
-void isr_init();
+void isr_init(void);
 #endif

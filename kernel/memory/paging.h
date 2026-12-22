@@ -13,7 +13,12 @@
 #define PAGE_CACHE_DISABLE (1ULL << 4)
 #define PAGE_ACCESSED      (1ULL << 5)
 #define PAGE_DIRTY         (1ULL << 6)
-#define PAGE_COW           (1ULL << 7)
+#define PAGE_HUGE          (1ULL << 7)
+#define PAGE_COW           (1ULL << 9)
+#define PAGE_PAT_HUGE      (1ULL << 12)
+#define PAGE_PAT_4K        (1ULL << 7)
+#define PAGE_ADDR_MASK     0x000FFFFFFFFFF000ULL
+#define PAGE_FB_WC         (PAGE_PAT_4K | PAGE_WRITE_THROUGH)
 #define PAGE_GLOBAL        (1ULL << 8)
 
 #define PML4_INDEX(virt)   (((virt) >> 39) & 0x1FF)
@@ -46,7 +51,7 @@ typedef struct {
 } address_space_t;
 
 int vmm_map(address_space_t *space, uint64_t virt, uint64_t phys, uint64_t flags);
-int vmm_unmap(address_space_t *space, uint64_t virt);
+int vmm_unmap(address_space_t *space, uint64_t virt, int free_frame);
 address_space_t *vmm_create_kernel_space(void);
 void vmm_switch_space(address_space_t *space);
 void enable_nxe(void);
@@ -54,5 +59,6 @@ void enable_wp(void);
 void vmm_apply_nx(address_space_t *space);
 int vmm_set_readonly(address_space_t *space, uint64_t virt_addr, uint64_t size);
 void vmm_map_framebuffer(address_space_t *space, Canvas *cv);
+void pat_init(void);
 
 #endif

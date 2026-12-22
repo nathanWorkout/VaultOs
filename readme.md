@@ -74,7 +74,7 @@ Peu importe ce qui se passe dans l'espace utilisateur — mauvaise config, drive
 
 ## Architecture
 
-VaultOs adopte une architecture inspirée des noyaux monolithiques (Windows NT), avec une séparation stricte entre le Core immuable et les espaces utilisateur isolés par profil.
+VaultOs adopte une architecture inspirée des noyaux monolithiques (Windows NT), avec à terme une séparation stricte entre le Core immuable et les espaces utilisateur isolés par profil. Pour l'instant tout tourne en ring 0 : le mode utilisateur, les syscalls et le context switch sont prévus.
 
 ### Mémoire
 
@@ -82,23 +82,23 @@ VaultOs adopte une architecture inspirée des noyaux monolithiques (Windows NT),
 |-----------|------|
 | **PMM** | Allocateur physique bitmap, bootstrap |
 | **VMM** | Gestion de la mémoire virtuelle, pagination 64 bits |
-| **Heap** | Allocateur kernel |
+| **Heap** | `kmalloc` à classes de tailles (32 o à 2 Ko) + grandes allocations en pages |
 
 ### Interruptions & CPU
 
 | Composant | Rôle |
 |-----------|------|
 | **GDT** | Segments noyau / utilisateur |
-| **IDT** | 256 entrées, ISR stubs, gestion des exceptions CPU |
-| **TSS** | Stack kernel mise à jour à chaque context switch |
-| **PIC** | Remappé, IRQs gérés proprement |
+| **IDT** | 256 entrées, 48 remplies (32 exceptions + 16 IRQ), #DF/NMI/#MC sur piles IST |
+| **TSS** | RSP0 et piles IST (mise à jour au context switch : prévu) |
+| **PIC** | Remappé, stub IRQ générique, IRQ parasites 7/15 ignorées |
 
 ### Graphique
 
 - Framebuffer via Limine
-- Primitives de dessin (`fill_rect`, `draw_line`, `blit`)
+- Primitives de dessin (`put_pixel`, `draw_rectangle`, `draw_circle`, `color_screen`)
 - **SSAA** et **SDF** fonctionnels
-- Chargeur de fond d'écran avec parsing PNG *(en cours)*
+- Décodeur PNG (DEFLATE, 8 bits, RGB/RGBA/gris) *(en cours)*
 
 ### Shell & TTY
 
@@ -150,12 +150,15 @@ Comme tout système d'exploitation, VaultOs n'est pas exempt de failles kernel. 
 | `cat <fichier>` | Affiche le contenu d'un fichier |
 | `write <nom> <contenu>` | Crée ou écrase un fichier avec le contenu donné |
 | `mkdir <dossier>` | Crée un répertoire |
-| `rm <fichier>` | Supprime un fichier |
-| `cd <chemin>` | Change de répertoire |
+| `rm <chemin>` | Supprime un fichier ou un dossier vide (masque un fichier partagé ou Core pour ce profil) |
+| `cd <chemin>` | Change de répertoire (`..` et `.` gérés) |
 | `publish <fichier>` | Publie un fichier vers la couche partagée (Layer 1) |
+| `depublish <fichier>` | Ramène un fichier publié dans la couche privée |
 | `list profile` | Liste tous les profils existants |
 | `create profile <nom>` | Crée un nouveau profil |
 | `switch profile <nom>` | Bascule vers un autre profil |
+| `destroy profile <nom>` | Supprime un profil et ses fichiers |
+| `keymap <azerty\|qwerty>` | Change la disposition du clavier |
 
 ---
 
@@ -181,8 +184,11 @@ cd Nathan-OS
 # Compiler et lancer QEMU directement
 make full
 
-# Créer uniquement l'image (sans lancer QEMU)
+# Créer uniquement l'image BIOS + UEFI (sans lancer QEMU)
 make img
+
+# Écrire l'image sur une clé USB (le périphérique est obligatoire)
+make usb DEV=/dev/sdX
 ```
 
 ---
@@ -197,8 +203,9 @@ Nathan-OS/
 │   │   ├── keyboard/            # Driver clavier PS/2
 │   │   └── mouse/               # Driver souris PS/2
 │   ├── Graphic/
-│   │   └── gui/
-│   │       └── wallpaper_loader/  # Chargeur PNG (en cours)
+│   │   ├── core/                # Framebuffer, police, couleurs
+│   │   ├── renderer/            # Rendu 2D, SDF, SSAA
+│   │   └── ui/                  # Kernel panic, profil par défaut, PNG
 │   ├── idt/                     # Interruptions & exceptions
 │   ├── io/                      # Ports E/S
 │   ├── lib/                     # Libc interne (sqrt, string, memory)

@@ -1,13 +1,16 @@
 [BITS 64]
 [global _start]
 [global kernel_stack_top]
+[global kernel_stack_guard]
 [extern kmain]
 
-section .bss
-align 16
+section .bss nobits alloc noexec write align=4096
+
+kernel_stack_guard:
+  resb 4096
 
 kernel_stack_bottom:
-  resb 16384
+  resb 65536
 
 kernel_stack_top:
 
@@ -25,12 +28,6 @@ _start:
   or rax, (1 << 9)  ; allows FXSAVE/FXRSTOR and SSE
   or rax, (1 << 10) ; Enables #XF exceptions for SSE
   mov cr4, rax
-
-  ; gdt segments
-  mov ax, 0x10
-  mov ss, ax
-  mov ds, ax
-  mov es, ax
 
   ; set fs and gs to 0 because they are not used in 64 bits mode
   xor ax, ax

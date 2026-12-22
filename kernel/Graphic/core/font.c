@@ -6,7 +6,9 @@
 #include <stdint.h>
 
 void draw_char(Canvas *cv, char c, int x, int y, uint32_t color, int scale) {
-    unsigned char *data = font8x16[(int)c];
+    unsigned char idx = (unsigned char)c;
+    if (idx >= 128) idx = '?';
+    const unsigned char *data = font8x16[idx];
     
     for(int i = 0; i < 16; i++)
         for(int j = 0; j < 8; j++)

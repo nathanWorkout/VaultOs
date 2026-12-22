@@ -1,9 +1,12 @@
 #include <stdint.h>
 #include <stdarg.h>
+#include <stddef.h>
 #include "Graphic/gfx.h"
 #include "Graphic/core/font.h"
 #include "Graphic/renderer/2d_renderer.h"
 #include "../io/io.h"
+#include "../memory/kmalloc.h"
+#include "../lib/string.h"
 
 #define SCALE 1
 #define CHAR_W (8 * SCALE) // character width in pixels
@@ -16,6 +19,13 @@ static uint32_t color = 0xFFFFFFFF;
 static int TTY_COLS;
 static int TTY_ROWS;
 
+typedef struct {
+    char     ch;
+    uint32_t color;
+} tty_cell_t;
+
+static tty_cell_t *cells = NULL;
+
 int tty_get_cols(void) { return TTY_COLS; }
 int tty_get_rows(void) { return TTY_ROWS; }
 
@@ -25,9 +35,33 @@ void tty_init(Canvas c) {
     TTY_ROWS = cv.height / CHAR_H;
     cursor_x = 0;
     cursor_y = 0;
-    outb(0x3d4, 0x0a);
-    outb(0x3d5, 0x20); // disable hardware VGA cursor
+    cells = kmalloc((uint64_t)TTY_COLS * TTY_ROWS * sizeof(tty_cell_t));
     color_screen(&cv, 0x00000000);
+}
+
+static void cell_set(int x, int y, char ch, uint32_t col) {
+    if (!cells) return;
+    cells[y * TTY_COLS + x].ch    = ch;
+    cells[y * TTY_COLS + x].color = col;
+}
+
+static void tty_scroll(void) {
+    if (!cells) {
+        color_screen(&cv, 0x00000000);
+        return;
+    }
+    uint64_t row_bytes = (uint64_t)TTY_COLS * sizeof(tty_cell_t);
+    memcpy(cells, cells + TTY_COLS, row_bytes * (TTY_ROWS - 1));
+    memset(cells + (uint64_t)(TTY_ROWS - 1) * TTY_COLS, 0, row_bytes);
+
+    color_screen(&cv, 0x00000000);
+    for (int y = 0; y < TTY_ROWS - 1; y++) {
+        for (int x = 0; x < TTY_COLS; x++) {
+            tty_cell_t *c = &cells[y * TTY_COLS + x];
+            if (c->ch && c->ch != ' ')
+                draw_char(&cv, c->ch, x * CHAR_W, y * CHAR_H, c->color, SCALE);
+        }
+    }
 }
 
 // Print a character, handle special chars (\n \r \t \b) and scroll when reaching bottom
@@ -39,11 +73,18 @@ void putchar(char c) {
         case '\b':
             if (cursor_x > 0) {
                 cursor_x--;
-                draw_rectangle(&cv, cursor_x * CHAR_W, cursor_y * CHAR_H, CHAR_W, CHAR_H, 0x000000);
+            } else if (cursor_y > 0) {
+                cursor_y--;
+                cursor_x = TTY_COLS - 1;
+            } else {
+                break;
             }
+            draw_rectangle(&cv, cursor_x * CHAR_W, cursor_y * CHAR_H, CHAR_W, CHAR_H, 0x000000);
+            cell_set(cursor_x, cursor_y, 0, 0);
             break;
         default:
             draw_char(&cv, c, cursor_x * CHAR_W, cursor_y * CHAR_H, color, SCALE);
+            cell_set(cursor_x, cursor_y, c, color);
             cursor_x++;
             break;
     }
@@ -53,18 +94,8 @@ void putchar(char c) {
         cursor_y++;
     }
 
-    if (cursor_y >= TTY_ROWS) { // scroll
-        for (int y = 1; y < TTY_ROWS; y++) {
-            for (int x = 0; x < TTY_COLS; x++) {
-                for (int py = 0; py < CHAR_H; py++) {
-                    for (int px = 0; px < CHAR_W; px++) {
-                        uint32_t pixel = cv.address[(y * CHAR_H + py) * (cv.pitch / 4) + x * CHAR_W + px];
-                        cv.address[((y-1) * CHAR_H + py) * (cv.pitch / 4) + x * CHAR_W + px] = pixel;
-                    }
-                }
-            }
-        }
-        draw_rectangle(&cv, 0, (TTY_ROWS - 1) * CHAR_H, cv.width, CHAR_H, 0x000000);
+    if (cursor_y >= TTY_ROWS) {
+        tty_scroll();
         cursor_y = TTY_ROWS - 1;
         cursor_x = 0;
     }
@@ -79,59 +110,89 @@ void puts(const char *s) {
     putchar('\n');
 }
 
-// support %c, %s, %d, %x
+static int print_str(const char *s) {
+    int count = 0;
+    if (s == NULL) s = "(null)";
+    while (*s) { putchar(*s++); count++; }
+    return count;
+}
+
+static int print_unsigned(uint64_t n, int base, int prefix) {
+    char buf[24];
+    const char digits[] = "0123456789ABCDEF";
+    int i = 0, count = 0;
+    if (prefix) { putchar('0'); putchar('x'); count += 2; }
+    do { buf[i++] = digits[n % base]; n /= base; } while (n);
+    while (i > 0) { putchar(buf[--i]); count++; }
+    return count;
+}
+
+static int print_signed(int64_t n) {
+    int count = 0;
+    uint64_t u = (uint64_t)n;
+    if (n < 0) { putchar('-'); count++; u = (uint64_t)0 - u; }
+    return count + print_unsigned(u, 10, 0);
+}
+
+// support %c, %s, %d, %u, %x, %p, %%, with l for 64 bits
 int printk(const char *fmt, ...) {
     va_list args;
     va_start(args, fmt);
     int count = 0;
 
     while (*fmt) {
-        if (*fmt == '%') {
-            fmt++;
-            switch (*fmt) {
-                case 'c': {
-                    char c = (char)va_arg(args, int);
-                    putchar(c);
-                    count++;
-                    break;
-                }
-                case 's': {
-                    char *s = va_arg(args, char*);
-                    while (*s) { putchar(*s++); count++; }
-                    break;
-                }
-                case 'd': {
-                    char buffer[20];
-                    int i = 19;
-                    int n = va_arg(args, int);
-                    if (n == 0) { buffer[i--] = '0'; }
-                    while (n > 0) { buffer[i--] = '0' + (n % 10); n /= 10; }
-                    while (++i < 20) { putchar(buffer[i]); count++; }
-                    break;
-                }
-                case 'x': {
-                    char buf[19];
-                    buf[0] = '0'; buf[1] = 'x';
-                    const char hex[] = "0123456789ABCDEF";
-                    uint64_t n = va_arg(args, uint64_t);
-                    for (int i = 15; i >= 0; i--) { buf[2+i] = hex[n & 0xF]; n >>= 4; }
-                    buf[18] = '\0';
-                    for (int i = 0; buf[i]; i++) { putchar(buf[i]); count++; }
-                    break;
-                }
-            }
-            fmt++;
-        } else {
-            putchar(*fmt);
-            fmt++;
+        if (*fmt != '%') {
+            putchar(*fmt++);
             count++;
+            continue;
         }
+
+        fmt++;
+        int is_long = 0;
+        while (*fmt == 'l') { is_long = 1; fmt++; }
+
+        switch (*fmt) {
+            case '\0':
+                putchar('%');
+                count++;
+                va_end(args);
+                return count;
+            case '%':
+                putchar('%');
+                count++;
+                break;
+            case 'c':
+                putchar((char)va_arg(args, int));
+                count++;
+                break;
+            case 's':
+                count += print_str(va_arg(args, const char *));
+                break;
+            case 'd':
+            case 'i':
+                count += print_signed(is_long ? va_arg(args, int64_t) : va_arg(args, int));
+                break;
+            case 'u':
+                count += print_unsigned(is_long ? va_arg(args, uint64_t) : va_arg(args, unsigned int), 10, 0);
+                break;
+            case 'x':
+                count += print_unsigned(is_long ? va_arg(args, uint64_t) : va_arg(args, unsigned int), 16, 1);
+                break;
+            case 'p':
+                count += print_unsigned((uint64_t)va_arg(args, void *), 16, 1);
+                break;
+            default:
+                putchar('%');
+                putchar(*fmt);
+                count += 2;
+                break;
+        }
+        fmt++;
     }
 
     va_end(args);
     return count;
 }
-
 
 void tty_set_color(uint32_t c) {
     color = c;
@@ -139,6 +200,8 @@ void tty_set_color(uint32_t c) {
 
 void tty_clear(void) {
     color_screen(&cv, 0x00000000);
+    if (cells)
+        memset(cells, 0, (uint64_t)TTY_COLS * TTY_ROWS * sizeof(tty_cell_t));
     cursor_x = 0;
     cursor_y = 0;
 }
@@ -146,14 +209,25 @@ void tty_clear(void) {
 
 // work only in vm
 void tty_reboot(void) {
-    uint8_t val = inb(0x64);
-    while (val & 0x02) val = inb(0x64);
-    outb(0x64, 0xFE);
+    __asm__ volatile ("cli");
 
-    __asm__ volatile (
-        "lidt 0\n"
-        "int $3\n"
-    );
+    for (int i = 0; i < 100000 && (inb(0x64) & 0x02); i++)
+        io_wait();
+    outb(0x64, 0xFE);
+    for (int i = 0; i < 100000; i++)
+        io_wait();
+
+    outb(0xCF9, 0x02);
+    io_wait();
+    outb(0xCF9, 0x06);
+    for (int i = 0; i < 100000; i++)
+        io_wait();
+
+    static const struct __attribute__((packed)) {
+        uint16_t limit;
+        uint64_t base;
+    } null_idt = { 0, 0 };
+    __asm__ volatile ("lidt %0\n\tint3" : : "m"(null_idt));
 
     while (1) __asm__ volatile("hlt");
 }

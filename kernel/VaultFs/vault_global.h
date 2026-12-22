@@ -4,6 +4,4 @@
 
 extern VaultFs g_vaultfs;
 
-void vault_global_init(void);
-
 #endif

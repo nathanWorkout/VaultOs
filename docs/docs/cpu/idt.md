@@ -31,23 +31,23 @@ typedef struct __attribute__((packed)) {
 
 Chaque entrée fait 16 octets. L'adresse du handler est découpée en trois champs (`offset_low`, `offset_mid`, `offset_high`) éparpillés dans la struct, même héritage x86 que pour le GDT. `__attribute__((packed))` est obligatoire pour la même raison.
 
-`ist` et `zero` sont toujours à 0 dans cette implémentation mais doivent être présents, leur position est fixée par la convention Intel et le CPU les lit inconditionnellement.
+`zero` est toujours à 0 mais doit être présent, sa position est fixée par la convention Intel et le CPU le lit inconditionnellement. `ist` indique quelle stack de l'IST (dans le [TSS](./tss)) utiliser pour le handler : 0 garde la stack courante, 1 à 7 basculent sur une stack dédiée.
 
 ### Remplissage d'une entrée
 
 ```c
-void idt_set_entry(uint8_t num, uint64_t base, uint16_t selector, uint8_t flags) {
+void idt_set_entry(uint8_t num, uint64_t base, uint16_t selector, uint8_t flags, uint8_t ist) {
     idt[num].offset_low  = base & 0xFFFF;
     idt[num].offset_mid  = (base >> 16) & 0xFFFF;
     idt[num].offset_high = (base >> 32) & 0xFFFFFFFF;
     idt[num].selector    = selector;
-    idt[num].ist         = 0;
+    idt[num].ist         = ist & 0x7;
     idt[num].type_attr   = flags;
     idt[num].zero        = 0;
 }
 ```
 
-`base` est l'adresse du stub assembleur à exécuter lors de l'interruption. Elle est découpée en trois morceaux et placée dans les champs correspondants. `selector` est le sélecteur de segment depuis lequel le handler s'exécutera, `0x08` partout, soit le segment code kernel ring 0 défini dans le [GDT](../memory/gdt). `flags` encode le type de gate et le privilege level requis pour déclencher l'interruption.
+`base` est l'adresse du stub assembleur à exécuter lors de l'interruption. Elle est découpée en trois morceaux et placée dans les champs correspondants. `selector` est le sélecteur de segment depuis lequel le handler s'exécutera, `0x08` partout, soit le segment code kernel ring 0 défini dans le [GDT](../memory/gdt). `flags` encode le type de gate et le privilege level requis pour déclencher l'interruption. `ist` est utilisé pour le Double Fault (IST1) et pour NMI et Machine Check (IST2) : ces exceptions peuvent arriver avec une stack corrompue, elles ont donc leur propre stack.
 
 Les entrées sont remplies depuis `isr_init` dans [`isr.c`](./isr) et non depuis `idt_init`, `idt_init` se contente de préparer la table vide et de la charger.
 

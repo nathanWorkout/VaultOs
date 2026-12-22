@@ -10,8 +10,8 @@
 #include "isr.h"
 #include "idt.h"
 #include "com1.h"
-extern void irq0();
-extern void irq1();
+#include "framebuffer.h"
+#include <stddef.h>
 
 
 static void draw_hex(Canvas *cv, int x, int y, uint64_t val, uint32_t color) {
@@ -41,7 +41,7 @@ static void draw_dec(Canvas *cv, int x, int y, uint64_t val, uint32_t color) {
     draw_string(cv, buf + i + 1, x, y, color, 2);
 }
 
-void draw_error_screen(Canvas *cv, uint32_t *data, int w, int h) {
+void draw_error_screen(Canvas *cv, const uint32_t *data, int w, int h) {
     for (int dy = 0; dy < (int)cv->height; dy++) {
         for (int dx = 0; dx < (int)cv->width; dx++) {
             int src_x = (int)((int64_t)dx * w / (int64_t)cv->width);
@@ -64,12 +64,75 @@ void draw_string_panic(Canvas *cv) {
     draw_string(cv, "    Y8P    \"Y888888  \"Y88888 888  \"Y888       \"Y88888P\"   \"Y8888P\"  ", x, y, rgba(255, 220, 50, 255), 1); y += 16;
 }
 
-void kernel_panic_init(Canvas *cv, interrupt_frame_t *frame) {
+static volatile int panic_depth = 0;
 
+static const char *exception_name(uint64_t num) {
+    switch (num) {
+        case 0:  return "Division by zero";
+        case 1:  return "Debug";
+        case 2:  return "NMI";
+        case 3:  return "Breakpoint";
+        case 4:  return "Overflow";
+        case 5:  return "Bound range exceeded";
+        case 6:  return "Invalid operation";
+        case 7:  return "Device not available";
+        case 8:  return "Double fault";
+        case 10: return "Invalid TSS";
+        case 11: return "Segment not present";
+        case 12: return "Stack segment fault";
+        case 13: return "General protection fault";
+        case 14: return "Page fault";
+        case 16: return "x87 FPU exception";
+        case 17: return "Alignment check";
+        case 18: return "Machine check";
+        case 19: return "SIMD FP exception";
+        case 20: return "Virtualization exception";
+        case 21: return "Control protection";
+        case 29: return "VMM communication";
+        case 30: return "Security exception";
+        default: return "Unknown exception";
+    }
+}
+
+static void serial_reg(const char *name, uint64_t value) {
+    serial_print(name);
+    serial_print_hex(value);
+    serial_print("\n");
+}
+
+static void panic_serial(const char *msg, interrupt_frame_t *frame, uint64_t cr2) {
+    serial_print("\n[PANIC] ");
+    serial_print(msg);
+    serial_print("\n");
+    if (frame == NULL) return;
+    serial_reg("[PANIC] vector  = ", frame->num);
+    serial_reg("[PANIC] errcode = ", frame->error_code);
+    serial_reg("[PANIC] CR2     = ", cr2);
+    serial_reg("[PANIC] RIP     = ", frame->rip);
+    serial_reg("[PANIC] RSP     = ", frame->rsp);
+    serial_reg("[PANIC] RFLAGS  = ", frame->rflags);
+    serial_reg("[PANIC] CS      = ", frame->cs);
+    serial_reg("[PANIC] RAX     = ", frame->rax);
+    serial_reg("[PANIC] RBX     = ", frame->rbx);
+    serial_reg("[PANIC] RCX     = ", frame->rcx);
+    serial_reg("[PANIC] RDX     = ", frame->rdx);
+    serial_reg("[PANIC] RSI     = ", frame->rsi);
+    serial_reg("[PANIC] RDI     = ", frame->rdi);
+    serial_reg("[PANIC] RBP     = ", frame->rbp);
+}
+
+static void panic_halt(void) {
+    __asm__ volatile ("cli");
+    for (;;) {
+        __asm__ volatile ("hlt");
+    }
+}
+
+static void panic_draw(Canvas *cv, const char *msg, interrupt_frame_t *frame, uint64_t cr2) {
     draw_error_screen(cv, wolf_data, WOLF_W, WOLF_H);
     draw_string_panic(cv);
 
-    int x = 40;              
+    int x = 40;
     int y = 40 + 8 * 16 + 8;
 
     draw_rectangle(cv, x, y, 8 * 12 * 2, 16 * 2, rgba(255, 0, 0, 255));
@@ -79,31 +142,10 @@ void kernel_panic_init(Canvas *cv, interrupt_frame_t *frame) {
     draw_string(cv, "You broke the system. Congrats.", x, y, rgba(255, 255, 255, 255), 1);
     y += 16 + 4;
 
-    const char *msg = "Unknown exception";
-    if      (frame->num == 0)  msg = "Division by zero";
-    else if (frame->num == 1)  msg = "Debug";
-    else if (frame->num == 2)  msg = "NMI";
-    else if (frame->num == 3)  msg = "Breakpoint";
-    else if (frame->num == 4)  msg = "Overflow";
-    else if (frame->num == 5)  msg = "Bound range exceeded";
-    else if (frame->num == 6)  msg = "Invalid operation";
-    else if (frame->num == 7)  msg = "Device not available";
-    else if (frame->num == 8)  msg = "Double fault";
-    else if (frame->num == 10) msg = "Invalid TSS";
-    else if (frame->num == 11) msg = "Segment not present";
-    else if (frame->num == 12) msg = "Stack segment fault";
-    else if (frame->num == 13) msg = "General protection fault";
-    else if (frame->num == 14) msg = "Page fault";
-    else if (frame->num == 16) msg = "x87 FPU exception";
-    else if (frame->num == 17) msg = "Alignment check";
-    else if (frame->num == 18) msg = "Machine check";
-    else if (frame->num == 19) msg = "SIMD FP exception";
-
-
     int rx = cv->width / 2 - 20;
     int ry = 30;
-    int rw = cv->width / 2 + 10;  
-    int rh = 376;
+    int rw = cv->width / 2 + 10;
+    int rh = frame ? 400 : 120;
 
     draw_rectangle(cv, rx,           ry,          rw, 1,  rgba(80, 255, 200, 255));
     draw_rectangle(cv, rx,           ry + rh - 1, rw, 1,  rgba(80, 255, 200, 255));
@@ -114,6 +156,13 @@ void kernel_panic_init(Canvas *cv, interrupt_frame_t *frame) {
 
     int tx = rx + 16;
     int ty = ry + 16;
+
+    if (frame == NULL) {
+        draw_string(cv, "Reason    :", tx, ty, rgba(150, 150, 150, 255), 2);
+        ty += 28;
+        draw_string(cv, msg, tx, ty, rgba(255, 80, 80, 255), 2);
+        return;
+    }
 
     draw_string(cv, "Exception :", tx, ty, rgba(150, 150, 150, 255), 2);
     draw_dec(cv, tx + 12 * 8 * 2, ty, frame->num, rgba(255, 80, 80, 255));
@@ -130,50 +179,48 @@ void kernel_panic_init(Canvas *cv, interrupt_frame_t *frame) {
     draw_rectangle(cv, tx, ty, rw - 32, 1, rgba(80, 255, 200, 150));
     ty += 12;
 
-    draw_string(cv, "RIP    :", tx, ty, rgba(150, 150, 150, 255), 2);
-    draw_hex(cv, tx + 9 * 8 * 2, ty, frame->rip, rgba(255, 220, 50, 255));
-    ty += 24;
+    const char *names[] = { "RIP    :", "RSP    :", "RFLAGS :", "CS     :", "CR2    :",
+                            "RAX    :", "RBX    :", "RCX    :", "RDX    :", "RSI    :", "RDI    :" };
+    uint64_t values[] = { frame->rip, frame->rsp, frame->rflags, frame->cs, cr2,
+                          frame->rax, frame->rbx, frame->rcx, frame->rdx, frame->rsi, frame->rdi };
 
-    draw_string(cv, "RSP    :", tx, ty, rgba(150, 150, 150, 255), 2);
-    draw_hex(cv, tx + 9 * 8 * 2, ty, frame->rsp, rgba(255, 220, 50, 255));
-    ty += 24;
+    for (int i = 0; i < 11; i++) {
+        draw_string(cv, names[i], tx, ty, rgba(150, 150, 150, 255), 2);
+        draw_hex(cv, tx + 9 * 8 * 2, ty, values[i], rgba(255, 220, 50, 255));
+        ty += 24;
+    }
+}
 
-    draw_string(cv, "RFLAGS :", tx, ty, rgba(150, 150, 150, 255), 2);
-    draw_hex(cv, tx + 9 * 8 * 2, ty, frame->rflags, rgba(255, 220, 50, 255));
-    ty += 24;
+void kernel_panic_init(Canvas *cv, interrupt_frame_t *frame) {
+    __asm__ volatile ("cli");
+    int depth = ++panic_depth;
 
-    draw_string(cv, "CS     :", tx, ty, rgba(150, 150, 150, 255), 2);
-    draw_hex(cv, tx + 9 * 8 * 2, ty, frame->cs, rgba(255, 220, 50, 255));
-    ty += 24;
+    uint64_t cr2;
+    __asm__ volatile ("mov %%cr2, %0" : "=r"(cr2));
 
-    draw_string(cv, "RAX    :", tx, ty, rgba(150, 150, 150, 255), 2);
-    draw_hex(cv, tx + 9 * 8 * 2, ty, frame->rax, rgba(255, 220, 50, 255));
-    ty += 24;
+    const char *msg = frame ? exception_name(frame->num) : "Kernel panic";
+    panic_serial(msg, frame, cr2);
 
-    draw_string(cv, "RBX    :", tx, ty, rgba(150, 150, 150, 255), 2);
-    draw_hex(cv, tx + 9 * 8 * 2, ty, frame->rbx, rgba(255, 220, 50, 255));
-    ty += 24;
-
-    draw_string(cv, "RCX    :", tx, ty, rgba(150, 150, 150, 255), 2);
-    draw_hex(cv, tx + 9 * 8 * 2, ty, frame->rcx, rgba(255, 220, 50, 255));
-    ty += 24;
-
-    draw_string(cv, "RDX    :", tx, ty, rgba(150, 150, 150, 255), 2);
-    draw_hex(cv, tx + 9 * 8 * 2, ty, frame->rdx, rgba(255, 220, 50, 255));
-    ty += 24;
-
-    draw_string(cv, "RSI    :", tx, ty, rgba(150, 150, 150, 255), 2);
-    draw_hex(cv, tx + 9 * 8 * 2, ty, frame->rsi, rgba(255, 220, 50, 255));
-    ty += 24;
-
-    draw_string(cv, "RDI    :", tx, ty, rgba(150, 150, 150, 255), 2);
-    draw_hex(cv, tx + 9 * 8 * 2, ty, frame->rdi, rgba(255, 220, 50, 255));
+    if (depth == 1)
+        panic_draw(cv, msg, frame, cr2);
+    else
+        serial_print("[PANIC] nested panic, screen not redrawn\n");
 
     serial_print("[PANIC] end\n");
+    panic_halt();
+}
 
-
+void kernel_panic_msg(const char *msg) {
     __asm__ volatile ("cli");
-    for (;;) {
-        __asm__ volatile ("hlt");
+    int depth = ++panic_depth;
+
+    panic_serial(msg, NULL, 0);
+
+    if (depth == 1) {
+        Canvas cv = fb_get_canvas();
+        panic_draw(&cv, msg, NULL, 0);
     }
+
+    serial_print("[PANIC] end\n");
+    panic_halt();
 }

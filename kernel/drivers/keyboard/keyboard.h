@@ -3,6 +3,7 @@
 
 #include <stdint.h>
 
-void irq1_handler();
+void irq1_handler(void);
+void keyboard_set_layout(int azerty);
 
 #endif

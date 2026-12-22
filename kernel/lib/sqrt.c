@@ -1,3 +1,4 @@
+#include "sqrt.h"
 #include <stdint.h>
 
 /*
@@ -85,7 +86,7 @@
 
 
 // WHEN YOU USE THIS FUNCTION REMEMBER TO DIVIDE BY 1000 IF YOU DON'T WANT DECIMALS
-int64_t sqrt(int64_t x) {
+int64_t isqrt_milli(int64_t x) {
     if (x <= 0) return 0;
     int64_t n = x * 1000000LL;
 

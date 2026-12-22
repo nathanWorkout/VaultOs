@@ -13,38 +13,32 @@
 #define SCALE 1
 #define CHAR_W (8 * SCALE)
 #define CHAR_H (16 * SCALE)
-#define GUI_COLS (1280 / CHAR_W)
-#define GUI_ROWS (1280 / CHAR_H)
 
 #include "wallpaper/png.h"
 
 void default_profile_init(Canvas cv, PngContext wallpaper) {
     tty_clear();
 
-    if (wallpaper.pixels != NULL) {
-        uint32_t bytes_per_pixel;
-        switch (wallpaper.color_type) {
-            case PNG_COLOR_RGB:  bytes_per_pixel = 3; break;
-            case PNG_COLOR_RGBA: bytes_per_pixel = 4; break;
-            default:             bytes_per_pixel = 3; break;
-        }
+    if (wallpaper.pixels != NULL && wallpaper.bytes_per_pixel != 0) {
+        uint32_t bpp = wallpaper.bytes_per_pixel;
+        uint64_t stride = (uint64_t)wallpaper.width * bpp + 1;
 
         for (uint32_t y = 0; y < wallpaper.height && y < (uint32_t)cv.height; y++) {
-            uint32_t row_start = y * (wallpaper.width * bytes_per_pixel + 1) + 1;
+            uint64_t row_start = y * stride + 1;
             for (uint32_t x = 0; x < wallpaper.width && x < (uint32_t)cv.width; x++) {
-                uint32_t idx = row_start + x * bytes_per_pixel;
-                uint8_t r = wallpaper.pixels[idx];
-                uint8_t g = wallpaper.pixels[idx + 1];
-                uint8_t b = wallpaper.pixels[idx + 2];
-                uint8_t a = (bytes_per_pixel == 4) ? wallpaper.pixels[idx + 3] : 255;
+                const uint8_t *px = wallpaper.pixels + row_start + (uint64_t)x * bpp;
+                uint8_t r, g, b, a = 255;
+                if (bpp >= 3) {
+                    r = px[0]; g = px[1]; b = px[2];
+                    if (bpp == 4) a = px[3];
+                } else {
+                    r = g = b = px[0];
+                    if (bpp == 2) a = px[1];
+                }
                 put_pixel(&cv, x, y, rgba(r, g, b, a));
             }
         }
     } else {
         color_screen(&cv, rgba(13, 137, 203, 255));
-    }
-
-    while (1) {
-        __asm__ volatile("hlt");
     }
 }

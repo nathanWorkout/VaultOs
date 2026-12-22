@@ -18,7 +18,7 @@ typedef struct __attribute__((packed)) {
     uint64_t base;
 } gdt_descriptor_t;
 
-extern gdt_entry_t gdt[];
+extern gdt_entry_t gdt[GDT_ENTRY_COUNT];
 
 void gdt_init(void);
 void gdt_set_tss_entry(uint64_t base, uint64_t limit);

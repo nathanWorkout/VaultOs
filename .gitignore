@@ -1,4 +1,6 @@
 boot.img
-boot.img
-boot.img
 build/
+*.img
+*.iso
+*.log
+OVMF_VARS.fd

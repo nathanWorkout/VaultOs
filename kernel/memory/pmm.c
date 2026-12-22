@@ -17,8 +17,8 @@
     It covers all physical memory and handles dynamic allocation. 
 */
 
-extern char kernel_phys_start; // start address of the kernel (no higher half)
-extern char kernel_phys_end;  // end address of the kernel (no higher half)
+extern char kernel_virt_start;
+extern char kernel_virt_end;
 
 #define BITMAP_SIZE 4096     // size of onepage bitmap
 #define MAX_PAGES   (BITMAP_SIZE * 64) // 4096 * 64 = 262144 pages = 1GB
@@ -33,21 +33,39 @@ static inline void bs_clear(uint64_t p) { bootstrap_bitmap[p/64] &= ~(1ULL << (p
 static uint64_t *full_bitmap       = NULL;
 static uint64_t  full_bitmap_pages = 0;
 
-#define MAX_BITMAP_PAGES 64
-static uint64_t bitmap_phys_pages[MAX_BITMAP_PAGES];
+static uint64_t bitmap_phys       = 0;
 static uint64_t bitmap_page_count = 0;
+
+static volatile int pmm_lock_flag = 0;
+
+static inline uint64_t pmm_lock(void) {
+    uint64_t rflags;
+    asm volatile("pushfq; pop %0; cli" : "=r"(rflags) :: "memory");
+    while (__atomic_test_and_set(&pmm_lock_flag, __ATOMIC_ACQUIRE))
+        asm volatile("pause");
+    return rflags;
+}
+
+static inline void pmm_unlock(uint64_t rflags) {
+    __atomic_clear(&pmm_lock_flag, __ATOMIC_RELEASE);
+    if (rflags & (1ULL << 9))
+        asm volatile("sti" ::: "memory");
+}
 
 void pmm_init(struct limine_memmap_response *memmap /*memory map that limine give me*/) {
     /*
         We set the entire bitmap array to 1 to avoid allocating a page from the kernel itself, 
-        for example — this ensures that we only allocate pages that the bootloader has marked as usable.
+        for example - this ensures that we only allocate pages that the bootloader has marked as usable.
     */
     for (int i = 0; i < BITMAP_SIZE; i++) {
         bootstrap_bitmap[i] = 0xFFFFFFFFFFFFFFFFULL;
     }
 
-    uint64_t kstart = (uint64_t)&kernel_phys_start;
-    uint64_t kend   = (uint64_t)&kernel_phys_end;
+    uint64_t ksize  = (uint64_t)&kernel_virt_end - (uint64_t)&kernel_virt_start;
+    uint64_t kstart = kernel_address_request.response
+                    ? kernel_address_request.response->physical_base
+                    : 0;
+    uint64_t kend   = kstart + ksize;
     uint64_t total_pages = 0;
 
     for (uint64_t i = 0; i < memmap->entry_count; i++) {
@@ -80,7 +98,7 @@ void pmm_init(struct limine_memmap_response *memmap /*memory map that limine giv
 }
 
 // real PMM initialization, after paging is enabled and the higher half is mapped
-void pmm_init_full(struct limine_memmap_response *memmap, address_space_t *space) {
+void pmm_init_full(struct limine_memmap_response *memmap) {
     uint64_t max_addr = 0;
     for (uint64_t i = 0; i < memmap->entry_count; i++) {
         struct limine_memmap_entry *e = memmap->entries[i];
@@ -90,53 +108,40 @@ void pmm_init_full(struct limine_memmap_response *memmap, address_space_t *space
     }
 
     uint64_t total_pages  = max_addr / PAGE_SIZE;
-    uint64_t bitmap_bytes = (total_pages + 7) / 8;
+    uint64_t words        = (total_pages + 63) / 64;
+    uint64_t bitmap_bytes = words * sizeof(uint64_t);
     bitmap_page_count     = (bitmap_bytes + PAGE_SIZE - 1) / PAGE_SIZE;
 
-
-    if (bitmap_page_count > MAX_BITMAP_PAGES) {
-        serial_print("[PMM]: Bitmap too large\n");
+    bitmap_phys = pmm_alloc_pages_contig(bitmap_page_count);
+    if (bitmap_phys == 0) {
+        serial_print("[PMM]: There are no more physical pages for RAM.\n");
         return;
     }
 
-    for (uint64_t i = 0; i < bitmap_page_count; i++) {
-        uint64_t phys = pmm_alloc_page();
-        if (phys == 0) {
-            serial_print("[PMM]: There are no more physical pages for RAM.\n");
-            return;
-        }
-        bitmap_phys_pages[i] = phys;
-    }
-
-    // beceause we are in the higher half, we need to convert physical addresses to virtual addresses
-    uint64_t bitmap_virt = phys_to_virt(bitmap_phys_pages[0]);
-    for (uint64_t i = 0; i < bitmap_page_count; i++) {
-        uint64_t virt = phys_to_virt(bitmap_phys_pages[i]);
-        vmm_map(space, virt, bitmap_phys_pages[i], PAGE_PRESENT | PAGE_RW);
-    }
-    full_bitmap       = (uint64_t *)bitmap_virt;
-    full_bitmap_pages = total_pages;
-
-    memset(full_bitmap, 0xFF, bitmap_bytes);
+    uint64_t *bitmap = (uint64_t *)phys_to_virt(bitmap_phys);
+    memset(bitmap, 0xFF, bitmap_page_count * PAGE_SIZE);
 
     for (uint64_t i = 0; i < memmap->entry_count; i++) {
         struct limine_memmap_entry *e = memmap->entries[i];
         if (e->type != LIMINE_MEMMAP_USABLE) continue;
         uint64_t first = e->base / PAGE_SIZE;
         uint64_t count = e->length / PAGE_SIZE;
-        for (uint64_t p = first; p < first + count; p++) {
-            if (p < full_bitmap_pages)
-                full_bitmap[p/64] &= ~(1ULL << (p%64));
-        }
+        for (uint64_t p = first; p < first + count && p < total_pages; p++)
+            bitmap[p/64] &= ~(1ULL << (p%64));
     }
 
-    for (uint64_t i = 0; i < bitmap_page_count; i++) {
-        uint64_t page = bitmap_phys_pages[i] / PAGE_SIZE;
-        if (page < full_bitmap_pages) {
-            full_bitmap[page/64] |= (1ULL << (page%64));
-        }
-    }
+    uint64_t bs_words = words < BITMAP_SIZE ? words : BITMAP_SIZE;
+    for (uint64_t i = 0; i < bs_words; i++)
+        bitmap[i] |= bootstrap_bitmap[i];
 
+    uint64_t first_bm_page = bitmap_phys / PAGE_SIZE;
+    for (uint64_t p = first_bm_page; p < first_bm_page + bitmap_page_count; p++)
+        bitmap[p/64] |= (1ULL << (p%64));
+
+    bitmap[0] |= 1ULL;
+
+    full_bitmap_pages = total_pages;
+    full_bitmap       = bitmap;
 }
 
 void pmm_switch_to_full(void) {
@@ -150,16 +155,18 @@ void pmm_switch_to_full(void) {
     memset(bootstrap_bitmap, 0xFF, sizeof(bootstrap_bitmap));
 }
 
-uint64_t pmm_alloc_page(void) {
+static uint64_t alloc_page_locked(void) {
     if (full_bitmap) {
         // Full PMM
         uint64_t size = (full_bitmap_pages + 63) / 64;
         for (uint64_t i = 0; i < size; i++) {
             if (full_bitmap[i] == 0xFFFFFFFFFFFFFFFFULL) continue;
             for (int bit = 0; bit < 64; bit++) {
+                uint64_t page = i * 64 + bit;
+                if (page >= full_bitmap_pages) break;
                 if (!(full_bitmap[i] & (1ULL << bit))) {
                     full_bitmap[i] |= (1ULL << bit);
-                    return (i * 64 + bit) * PAGE_SIZE;
+                    return page * PAGE_SIZE;
                 }
             }
         }
@@ -186,7 +193,14 @@ uint64_t pmm_alloc_page(void) {
     return 0;
 }
 
-void pmm_free_page(uint64_t addr) {
+uint64_t pmm_alloc_page(void) {
+    uint64_t f = pmm_lock();
+    uint64_t page = alloc_page_locked();
+    pmm_unlock(f);
+    return page;
+}
+
+static void free_page_locked(uint64_t addr) {
     if (addr & (PAGE_SIZE - 1)) {
         serial_print("[PMM] ERROR: free address not aligned 0x");
         serial_print_hex(addr);
@@ -228,9 +242,13 @@ void pmm_free_page(uint64_t addr) {
     bs_clear(page);
 }
 
-// allocates several consecutive pages in physical memory
-uint64_t pmm_alloc_pages_contig(uint64_t count) {
-    if (count == 0) return 0;
+void pmm_free_page(uint64_t addr) {
+    uint64_t f = pmm_lock();
+    free_page_locked(addr);
+    pmm_unlock(f);
+}
+
+static uint64_t alloc_contig_locked(uint64_t count) {
 
    uint64_t *bitmap;
     uint64_t total;
@@ -264,9 +282,19 @@ uint64_t pmm_alloc_pages_contig(uint64_t count) {
     return 0;
 }
 
+// allocates several consecutive pages in physical memory
+uint64_t pmm_alloc_pages_contig(uint64_t count) {
+    if (count == 0) return 0;
+    uint64_t f = pmm_lock();
+    uint64_t addr = alloc_contig_locked(count);
+    pmm_unlock(f);
+    return addr;
+}
+
 void pmm_free_pages_contig(uint64_t phys_addr, uint64_t count) {
+    uint64_t f = pmm_lock();
     uint64_t start = phys_addr / PAGE_SIZE;
-    for (uint64_t i = start; i < start + count; i++) {
-        pmm_free_page(i * PAGE_SIZE);
-    }
+    for (uint64_t i = start; i < start + count; i++)
+        free_page_locked(i * PAGE_SIZE);
+    pmm_unlock(f);
 }

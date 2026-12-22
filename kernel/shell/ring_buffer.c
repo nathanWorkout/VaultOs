@@ -9,6 +9,8 @@
 #include "VaultFs/vault_global.h"
 #include "../Graphic/ui/default_profile.h"
 #include "../Graphic/ui/wallpaper/png.h"
+#include "../memory/kmalloc.h"
+#include "../drivers/keyboard/keyboard.h"
 #include <stddef.h>
 
 #define VERSION "0.1"
@@ -23,37 +25,39 @@
 #define COL_ERROR    rgba(255,  69,  58, 255)
 
 static uint64_t current_profile_id = 1;
-static char current_path[256] = "/";
 
 extern volatile uint64_t pit_ticks;
 static ring_buffer_t rb; // Ring buffer for keyboard input
 
-extern uint8_t _binary_kernel_Graphic_ui_wallpaper_wallpaper_png_start[];
-extern uint8_t _binary_kernel_Graphic_ui_wallpaper_wallpaper_png_end[];
+extern const uint8_t _binary_kernel_Graphic_ui_wallpaper_wallpaper_png_start[];
+extern const uint8_t _binary_kernel_Graphic_ui_wallpaper_wallpaper_png_end[];
 
 
 // Push a character into the input ring buffer, called from IRQ1 handler
 void input_push(char c) {
-    if ((rb.head + 1) % 256 == rb.tail)
+    uint16_t head = rb.head;
+    uint16_t next = (head + 1) % RING_BUFFER_SIZE;
+    if (next == rb.tail)
         return;
-    rb.buffer[rb.head] = c;
-    rb.head = (rb.head + 1) % 256;
+    rb.buffer[head] = c;
+    __atomic_store_n(&rb.head, next, __ATOMIC_RELEASE);
 }
 
-char input_pop() {
-    if (rb.tail == rb.head)
+char input_pop(void) {
+    uint16_t tail = rb.tail;
+    if (tail == __atomic_load_n(&rb.head, __ATOMIC_ACQUIRE))
         return 0;
-    char c = rb.buffer[rb.tail];
-    rb.tail = (rb.tail + 1) % 256;
+    char c = rb.buffer[tail];
+    __atomic_store_n(&rb.tail, (uint16_t)((tail + 1) % RING_BUFFER_SIZE), __ATOMIC_RELEASE);
     return c;
 }
 
-int input_has_data() {
-    return rb.tail != rb.head;
+int input_has_data(void) {
+    return rb.tail != __atomic_load_n(&rb.head, __ATOMIC_ACQUIRE);
 }
 
 // Block until a key is pressed, blink cursor every 500ms while waiting
-char get_key() {
+char get_key(void) {
     uint64_t last = pit_ticks;
     int visible = 1;
     tty_draw_cursor(1);
@@ -63,7 +67,11 @@ char get_key() {
             tty_draw_cursor(visible);
             last = pit_ticks;
         }
-        __asm__ volatile("hlt");
+        __asm__ volatile("cli" ::: "memory");
+        if (input_has_data())
+            __asm__ volatile("sti" ::: "memory");
+        else
+            __asm__ volatile("sti; hlt" ::: "memory");
     }
     tty_draw_cursor(0);
     return input_pop();
@@ -83,13 +91,24 @@ void readline(char *buffer, int max) {
                 buffer[i] = 0;
                 putchar('\b');
             }
-        } else {
+        } else if ((unsigned char)c >= 0x20 && (unsigned char)c < 0x7F) {
             putchar(c);
             buffer[i] = c;
             i++;
         }
     }
+    while (i > 0 && buffer[i - 1] == ' ') i--;
     buffer[i] = '\0';
+    int start = 0;
+    while (buffer[start] == ' ') start++;
+    if (start > 0) {
+        int j = 0;
+        while (buffer[start + j] != '\0') {
+            buffer[j] = buffer[start + j];
+            j++;
+        }
+        buffer[j] = '\0';
+    }
 }
 
 // ==================== Rice =======================
@@ -102,7 +121,7 @@ void print_centered(const char *str) {
     puts(str);
 }
 
-void print_motd() {
+void print_motd(void) {
     putchar('\n');
     putchar('\n');
     putchar('\n');
@@ -126,10 +145,19 @@ void print_motd() {
     putchar('\n');
 }
 
+static void ls_print(VaultNode *node, void *ctx) {
+    (void)ctx;
+    if (node->type == VAULT_DIR)
+        printk("%s/\n", node->name);
+    else
+        puts(node->name);
+}
+
 // Main shell loop
 void shell_run(Canvas *cv) {
 
     vaultfs_create_profile(&g_vaultfs, 1, "default");
+    uint64_t next_profile_id = 2;
 
     uint64_t png_size = _binary_kernel_Graphic_ui_wallpaper_wallpaper_png_end
         - _binary_kernel_Graphic_ui_wallpaper_wallpaper_png_start;
@@ -157,13 +185,14 @@ void shell_run(Canvas *cv) {
         if (strcmp(buf, "help") == 0) {
             tty_set_color(COL_OUTPUT);
             puts("  clear                      clear the screen");
+            puts("  keymap <azerty|qwerty>     change the keyboard layout");
             puts("  say <text>                 print text to screen");
             puts("  reboot                     reboot the system");
             puts("  kernelpanic                trigger a kernel panic");
             puts("  ls                         list files in current directory");
             puts("  cat <file>                 print file content");
             puts("  write <file> <content>     write content to file");
-            puts("  rm <file>                  delete a file");
+            puts("  rm <path>                  delete a file or an empty directory");
             puts("  mkdir <dir>                create a directory");
             puts("  cd <path>                  change directory");
             puts("  publish <file>             publish file to shared layer");
@@ -178,6 +207,12 @@ void shell_run(Canvas *cv) {
         else if (strcmp(buf, "clear") == 0)
             tty_clear();
 
+        else if (strcmp(buf, "keymap azerty") == 0)
+            keyboard_set_layout(1);
+
+        else if (strcmp(buf, "keymap qwerty") == 0)
+            keyboard_set_layout(0);
+
         else if (strcmp(buf, "reboot") == 0)
             tty_reboot();
 
@@ -188,16 +223,16 @@ void shell_run(Canvas *cv) {
         }
 
         else if (strcmp(buf, "kernelpanic") == 0)
-            kernel_panic_init(cv, NULL);
+            kernel_panic_msg("Manual kernel panic from the shell");
 
         else if (strcmp(buf, "testgui") == 0) {
             uint64_t size;
-            uint8_t *raw = vaultfs_read(&g_vaultfs, current_profile_id, "wallpaper.png", &size);
+            const uint8_t *raw = vaultfs_read(&g_vaultfs, current_profile_id, "/wallpaper.png", &size);
             if (raw == NULL) {
                 tty_set_color(COL_ERROR);
                 puts("error: wallpaper.png not found in filesystem");
             } else {
-                PngContext ctx = png_decode(raw, size);
+                PngContext ctx = png_decode(raw, (uint32_t)size);
                 serial_println("color_type : ");
                 serial_print_hex(ctx.color_type);
                 serial_println("\n");
@@ -208,7 +243,11 @@ void shell_run(Canvas *cv) {
                 serial_print_hex(ctx.height);
                 serial_println("\n");
                 default_profile_init(*cv, ctx);
+                if (ctx.pixels) kfree(ctx.pixels);
+                get_key();
+                tty_clear();
             }
+            tty_set_color(COL_INPUT);
         }
 
         /*
@@ -219,61 +258,9 @@ void shell_run(Canvas *cv) {
         else if (strcmp(buf, "ls") == 0) {
             tty_set_color(COL_OUTPUT);
 
-            VaultProfile *p = NULL;
-            for (uint8_t i = 0; i < g_vaultfs.profile_count; i++) {
-                if (g_vaultfs.profiles[i].profile_id == current_profile_id) {
-                    p = &g_vaultfs.profiles[i];
-                    break;
-                }
-            }
-
-            if (p == NULL) {
+            if (vaultfs_list(&g_vaultfs, current_profile_id, ls_print, NULL) != 0) {
                 tty_set_color(COL_ERROR);
                 puts("error: no active profile found");
-            } else {
-                uint64_t cwd = p->cwd_inode;
-
-                VaultNode *n = p->layer2.head;
-                while (n) {
-                    if (n->parent_inode == cwd && n->type != VAULT_DELETED)
-                        puts(n->name);
-                    n = n->next;
-                }
-
-                n = g_vaultfs.layer1.head;
-                while (n) {
-                    if (n->parent_inode == cwd) {
-                        int masked = 0;
-                        VaultNode *m = p->layer2.head;
-                        while (m) {
-                            if (strcmp(m->name, n->name) == 0) { masked = 1; break; }
-                            m = m->next;
-                        }
-                        if (!masked) puts(n->name);
-                    }
-                    n = n->next;
-                }
-
-                n = g_vaultfs.layer0.head;
-                while (n) {
-                    if (n->parent_inode == cwd) {
-                        int masked = 0;
-                        VaultNode *m = p->layer2.head;
-                        while (m) {
-                            if (strcmp(m->name, n->name) == 0) { masked = 1; break; }
-                            m = m->next;
-                        }
-                        if (!masked) {
-                            m = g_vaultfs.layer1.head;
-                            while (m) {
-                                if (strcmp(m->name, n->name) == 0) { masked = 1; break; }
-                                m = m->next;
-                            }
-                        }
-                        if (!masked) puts(n->name);
-                    }
-                    n = n->next;
-                }
             }
             tty_set_color(COL_INPUT);
         }
@@ -302,7 +289,7 @@ void shell_run(Canvas *cv) {
         else if (strncmp(buf, "cat ", 4) == 0) {
             char *path = buf + 4;
             uint64_t size = 0;
-            uint8_t *data = vaultfs_read(&g_vaultfs, current_profile_id, path, &size);
+            const uint8_t *data = vaultfs_read(&g_vaultfs, current_profile_id, path, &size);
             if (data == NULL) {
                 tty_set_color(COL_ERROR);
                 printk("error: '%s' not found\n", path);
@@ -322,9 +309,6 @@ void shell_run(Canvas *cv) {
             if (ret != 0) {
                 tty_set_color(COL_ERROR);
                 printk("error: directory '%s' not found\n", path);
-            } else {
-                memcpy(current_path, path, 255);
-                current_path[255] = '\0';
             }
             tty_set_color(COL_INPUT);
         }
@@ -334,7 +318,7 @@ void shell_run(Canvas *cv) {
             int ret = vaultfs_delete(&g_vaultfs, current_profile_id, path);
             if (ret != 0) {
                 tty_set_color(COL_ERROR);
-                printk("error: cannot delete '%s' (not found or read-only)\n", path);
+                printk("error: cannot delete '%s' (not found, directory not empty or in use)\n", path);
             }
             tty_set_color(COL_INPUT);
         }
@@ -354,7 +338,7 @@ void shell_run(Canvas *cv) {
             int ret = vaultfs_publish(&g_vaultfs, current_profile_id, path);
             if (ret != 0) {
                 tty_set_color(COL_ERROR);
-                printk("error: cannot publish '%s' (not found in private layer or already deleted)\n", path);
+                printk("error: cannot publish '%s' (not in private layer or already published)\n", path);
             }
             tty_set_color(COL_INPUT);
         }
@@ -392,12 +376,12 @@ void shell_run(Canvas *cv) {
                 puts("usage: create profile <name>");
                 puts("error: missing profile name");
             } else {
-                static uint64_t next_id = 2;
-                int ret = vaultfs_create_profile(&g_vaultfs, next_id++, name);
+                int ret = vaultfs_create_profile(&g_vaultfs, next_profile_id, name);
                 if (ret != 0) {
                     tty_set_color(COL_ERROR);
-                    puts("error: cannot create profile (limit of 16 profiles reached)");
+                    puts("error: cannot create profile (name already used or limit of 16 profiles reached)");
                 } else {
+                    next_profile_id++;
                     tty_set_color(COL_OUTPUT);
                     printk("profile '%s' created\n", name);
                 }

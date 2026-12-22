@@ -52,10 +52,13 @@ typedef struct {
     uint8_t  *idat_buffer;
     uint32_t idat_size;
     uint8_t  *pixels;
+    uint8_t  bytes_per_pixel;
 } PngContext;
 
-uint32_t read_u32_be(uint8_t *p);
+#define PNG_MAX_PIXELS_SIZE (64ULL * 1024 * 1024)
+
+uint32_t read_u32_be(const uint8_t *p);
 int read_bits(BitReader *bit_reader, int n);
-PngContext png_decode(uint8_t *data, uint32_t size);
+PngContext png_decode(const uint8_t *data, uint32_t size);
 
 #endif

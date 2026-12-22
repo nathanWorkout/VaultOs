@@ -21,6 +21,6 @@ typedef struct {
 
 void mouse_init(void);
 void mouse_irq_handler(void);
-MouseState *mouse_get_state(void);
+volatile MouseState *mouse_get_state(void);
 
 #endif

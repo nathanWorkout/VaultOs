@@ -40,10 +40,13 @@ typedef struct {
     uint64_t next_inode;  
 } VaultFs;
 
+#define VAULT_NAME_MAX 127
+
+typedef void (*vault_list_cb)(VaultNode *node, void *ctx);
+
 void vaultfs_init         (VaultFs *fs);
-VaultNode *vaultfs_resolve(VaultFs *fs, uint64_t profile_id, const char *path);
-uint8_t *vaultfs_read     (VaultFs *fs, uint64_t profile_id, const char *path, uint64_t *size_out);
-int vaultfs_write         (VaultFs *fs, uint64_t profile_id, const char *path, uint8_t *data, uint64_t size);
+const uint8_t *vaultfs_read(VaultFs *fs, uint64_t profile_id, const char *path, uint64_t *size_out);
+int vaultfs_write         (VaultFs *fs, uint64_t profile_id, const char *path, const uint8_t *data, uint64_t size);
 VaultNode *vaultfs_create (VaultFs *fs, uint64_t profile_id, const char *name, uint64_t parent_inode, VaultNodeType type);
 int vaultfs_mkdir         (VaultFs *fs, uint64_t profile_id, const char *path);
 int vaultfs_delete        (VaultFs *fs, uint64_t profile_id, const char *path);
@@ -56,5 +59,6 @@ VaultNode *vaultfs_resolve_inode(VaultFs *fs, uint64_t profile_id, uint64_t inod
 VaultNode *vaultfs_resolve_path(VaultFs *fs, uint64_t profile_id, const char *path);
 int vaultfs_cd(VaultFs *fs, uint64_t profile_id, const char *path);
 void vaultfs_get_cwd_path(VaultFs *fs, uint64_t profile_id, char *out, uint64_t max);
+int vaultfs_list(VaultFs *fs, uint64_t profile_id, vault_list_cb cb, void *ctx);
 
 #endif

@@ -20,7 +20,11 @@ typedef struct __attribute__((packed)) {
 
 extern idt_entry_t idt[256];
 
-void idt_set_entry(uint8_t num, uint64_t base, uint16_t selector, uint8_t flags);
-void idt_init();
+#define IST_NONE 0
+#define IST_DF   1
+#define IST_NMI  2
+
+void idt_set_entry(uint8_t num, uint64_t base, uint16_t selector, uint8_t flags, uint8_t ist);
+void idt_init(void);
 
 #endif

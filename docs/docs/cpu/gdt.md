@@ -49,10 +49,10 @@ Le champ `flags_limit` est particulier : il contient à la fois les 4 bits hauts
 
 ```c
 gdt_set_entry(0, 0, 0, 0, 0);                              // null descriptor
-gdt_set_entry(1, 0x00000000, 0x000FFFFF, 0x9A, 0xA0);      // code kernel ring 0
-gdt_set_entry(2, 0x00000000, 0x000FFFFF, 0x92, 0x80);      // data kernel ring 0
-gdt_set_entry(3, 0x00000000, 0x000FFFFF, 0xFA, 0xA0);      // code utilisateur ring 3
-gdt_set_entry(4, 0x00000000, 0x000FFFFF, 0xF2, 0x80);      // data utilisateur ring 3
+gdt_set_entry(1, 0x00000000, 0x000FFFFF, 0x9B, 0xA0);      // code kernel ring 0
+gdt_set_entry(2, 0x00000000, 0x000FFFFF, 0x93, 0x80);      // data kernel ring 0
+gdt_set_entry(3, 0x00000000, 0x000FFFFF, 0xF3, 0x80);      // data utilisateur ring 3
+gdt_set_entry(4, 0x00000000, 0x000FFFFF, 0xFB, 0xA0);      // code utilisateur ring 3
 gdt_set_entry(5, 0, 0, 0x89, 0);                           // TSS low
 gdt_set_entry(6, 0, 0, 0, 0);                              // TSS high
 ```
@@ -60,10 +60,10 @@ gdt_set_entry(6, 0, 0, 0, 0);                              // TSS high
 | Index | Sélecteur | Contenu | Access |
 |-------|-----------|---------|--------|
 | 0 | `0x00` | Null descriptor (obligatoire, le CPU interdit de l'utiliser) | `0x00` |
-| 1 | `0x08` | Code kernel ring 0 | `0x9A` |
-| 2 | `0x10` | Data kernel ring 0 | `0x92` |
-| 3 | `0x18` | Code utilisateur ring 3 | `0xFA` |
-| 4 | `0x20` | Data utilisateur ring 3 | `0xF2` |
+| 1 | `0x08` | Code kernel ring 0 | `0x9B` |
+| 2 | `0x10` | Data kernel ring 0 | `0x93` |
+| 3 | `0x18` | Data utilisateur ring 3 | `0xF3` |
+| 4 | `0x20` | Code utilisateur ring 3 | `0xFB` |
 | 5 | `0x28` | TSS low | `0x89` |
 | 6 | `0x30` | TSS high | `0x00` |
 
@@ -84,13 +84,17 @@ L'octet `access` encode huit informations sur le segment :
 
 | Access | Binaire     | Signification                            |
 |--------|-------------|------------------------------------------|
-| `0x9A` | `1001 1010` | Présent, ring 0, code exécutable/lisible |
-| `0x92` | `1001 0010` | Présent, ring 0, data lecture/écriture   |
-| `0xFA` | `1111 1010` | Présent, ring 3, code exécutable/lisible |
-| `0xF2` | `1111 0010` | Présent, ring 3, data lecture/écriture   |
+| `0x9B` | `1001 1011` | Présent, ring 0, code exécutable/lisible |
+| `0x93` | `1001 0011` | Présent, ring 0, data lecture/écriture   |
+| `0xF3` | `1111 0011` | Présent, ring 3, data lecture/écriture   |
+| `0xFB` | `1111 1011` | Présent, ring 3, code exécutable/lisible |
 | `0x89` | `1000 1001` | Présent, ring 0, TSS disponible (type 9) |
 
 La seule différence entre kernel et user est dans les bits 5-6 : `00` pour ring 0, `11` pour ring 3.
+
+Le bit 0 (accédé) est mis à 1 dès le départ. Sinon le CPU l'écrit lui-même au premier chargement du segment, ce qui provoquerait un page fault une fois la page du GDT passée en lecture seule. Pour la même raison, le GDT est placé dans sa propre section `.gdt`, alignée sur une page.
+
+Les segments utilisateur sont dans l'ordre data puis code (index 3 puis 4) : c'est l'ordre qu'impose l'instruction `sysret` pour revenir en ring 3.
 
 Le TSS occupe deux entrées consécutives (5 et 6) car en 64 bits une entrée TSS fait 16 octets. Les 32 bits hauts de la base ne rentrent pas dans les 8 octets d'une entrée standard et débordent dans l'entrée suivante.
 
@@ -125,11 +129,11 @@ static inline void gdt_load(gdt_descriptor_t *gdtr) {
 
 La seule façon de modifier `cs` est via un far jump ou un far return, qui rechargent `cs` et `rip` en même temps de façon atomique. Le far jump avec adresse absolue 64 bits n'existe plus en mode long, il reste le far return, simulé en construisant manuellement ce qu'il attend sur la stack.
 
-#### lea 1f(%%rip), %%rax
+#### lea 1f(%rip), %rax
 
 Calcule l'adresse du label `1:` et la place dans `rax`. L'adresse est calculée en RIP-relative : `adresse = rip + offset`. Le `f` dans `1f` signifie forwar, l'assembleur cherche le prochain label `1:` en avant dans le code, convention pour les labels locaux anonymes. Après cette instruction, `rax` contient l'adresse exacte où l'exécution doit reprendre après le far return.
 
-#### push $0x08 et push %%rax
+#### push $0x08 et push %rax
 
 Un far return attend deux valeurs sur la stack : l'adresse de retour (`rip`), puis le sélecteur de segment (`cs`). Elles sont empilées dans l'ordre inverse car la stack croît vers le bas.
 
@@ -155,8 +159,8 @@ Dépile `rip` puis `cs`, valide l'entrée GDT pointée, recharge les deux regist
 
 ```nasm
 1:
-mov $0x10, %%ax
-mov %%ax, %%ds
+mov $0x10, %ax
+mov %ax, %ds
 ...
 ```
 
@@ -165,12 +169,12 @@ mov %%ax, %%ds
 #### Résumé du flux
 
 ```
-lgdt          → le CPU connaît le nouveau GDT, aucun segment rechargé
-lea + push    → faux contexte de retour construit sur la stack
-                rsp pointe sur [0x08, adresse 1:]
-lretq         → cs = 0x08, rip = adresse 1:, stack nettoyée
-1:            → ds, es, fs, gs, ss = 0x10
-                tous les registres de segment sont à jour
+lgdt          -> le CPU connaît le nouveau GDT, aucun segment rechargé
+lea + push    -> faux contexte de retour construit sur la stack
+                 rsp pointe sur [0x08, adresse 1:]
+lretq         -> cs = 0x08, rip = adresse 1:, stack nettoyée
+1:            -> ds, es, fs, gs, ss = 0x10
+                 tous les registres de segment sont à jour
 ```
 
 ### Mise à jour du TSS
@@ -185,7 +189,7 @@ void gdt_set_tss_entry(uint64_t base, uint64_t limit) {
 }
 ```
 
-Appelée par `tss_init` pour écrire l'adresse réelle du TSS dans les entrées 5 et 6. L'entrée 5 reçoit les 32 bits bas de la base via `gdt_set_entry`. Les 32 bits hauts sont écrits directement dans l'entrée 6 en castant son adresse en `uint32_t *` — le format d'entrée standard ne prévoit pas de champ pour eux. Le GDT est rechargé ensuite pour que le CPU prenne en compte la nouvelle entrée TSS.
+Appelée par `tss_init` pour écrire l'adresse réelle du TSS dans les entrées 5 et 6. L'entrée 5 reçoit les 32 bits bas de la base via `gdt_set_entry`. Les 32 bits hauts sont écrits directement dans l'entrée 6 en castant son adresse en `uint32_t *`, car le format d'entrée standard ne prévoit pas de champ pour eux. Le GDT est rechargé ensuite pour que le CPU prenne en compte la nouvelle entrée TSS.
 
 ## Ce qui est appelé ensuite
 

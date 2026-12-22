@@ -45,7 +45,7 @@ static const int distance_extra[] = {
 };
 
 // l'ordinateur stocke les bits en little endian, mais le format png le stocke en big endian
-uint32_t read_u32_be(uint8_t *p) {
+uint32_t read_u32_be(const uint8_t *p) {
     return ((uint32_t)p[0] << 24) |
            ((uint32_t)p[1] << 16) |
            ((uint32_t)p[2] <<  8) |
@@ -57,7 +57,7 @@ int read_bits(BitReader *bit_reader, int n) {
     if (n < 0 || n > 32) return -1; // au cas ou
     if (n == 0) return 0;
 
-    while (bit_reader->bit_count < n) {
+    while (bit_reader->bit_count < (uint32_t)n) {
         if (bit_reader->pos >= bit_reader->size) return -1;
         bit_reader->bits |= ((uint64_t)bit_reader->data[bit_reader->pos]) << bit_reader->bit_count;
         /*
@@ -263,9 +263,13 @@ static int inflate(BitReader *bit_reader, uint8_t *out, uint32_t cap) {
 
             case 2: {
                 // spec DEFLATE
-                int HLIT  = read_bits(bit_reader, 5) + 257;
-                int HDIST = read_bits(bit_reader, 5) + 1;
-                int HCLEN = read_bits(bit_reader, 4) + 4;
+                int hlit_raw  = read_bits(bit_reader, 5);
+                int hdist_raw = read_bits(bit_reader, 5);
+                int hclen_raw = read_bits(bit_reader, 4);
+                if (hlit_raw < 0 || hdist_raw < 0 || hclen_raw < 0) return -1;
+                int HLIT  = hlit_raw + 257;
+                int HDIST = hdist_raw + 1;
+                int HCLEN = hclen_raw + 4;
                 if (HLIT > 286 || HDIST > 30) return -1;
 
                 int order[19] = {
@@ -341,7 +345,7 @@ static int inflate(BitReader *bit_reader, uint8_t *out, uint32_t cap) {
     return 0;
 }
 
-PngContext png_decode(uint8_t *data, uint32_t size) {
+PngContext png_decode(const uint8_t *data, uint32_t size) {
     PngContext context = {0};
     serial_println("png_decode start");
 
@@ -349,16 +353,16 @@ PngContext png_decode(uint8_t *data, uint32_t size) {
     if (memcmp(data, PNG_MAGIC_NUMBER, 8) != 0) { serial_println("magic number have problem"); return context; }
     serial_println("magic is good");
 
-    uint8_t *start = data + 8; // on saute le magic number
-    uint8_t *end = data + size;
-    uint8_t *ptr;
+    const uint8_t *start = data + 8; // on saute le magic number
+    const uint8_t *end = data + size;
+    const uint8_t *ptr;
     uint32_t total_idat = 0;
     ptr = start;
 
     while (ptr + 12 <= end) {
         uint32_t length = read_u32_be(ptr);
-        uint8_t *type = ptr + 4;
-        uint8_t *chunk_data = ptr + 8;
+        const uint8_t *type = ptr + 4;
+        const uint8_t *chunk_data = ptr + 8;
 
         if (length > (uint32_t)(end - chunk_data) || (uint32_t)(end - chunk_data) - length < 4) break;
 
@@ -399,8 +403,8 @@ PngContext png_decode(uint8_t *data, uint32_t size) {
     ptr = start;
     while (ptr + 12 <= end) {
         uint32_t length = read_u32_be(ptr);
-        uint8_t *type = ptr + 4;
-        uint8_t *chunk_data = ptr + 8;
+        const uint8_t *type = ptr + 4;
+        const uint8_t *chunk_data = ptr + 8;
 
         if (length > (uint32_t)(end - chunk_data) || (uint32_t)(end - chunk_data) - length < 4) break;
 
@@ -428,12 +432,26 @@ PngContext png_decode(uint8_t *data, uint32_t size) {
         case PNG_COLOR_RGBA:   bytes_per_pixel = 4; break;
         case PNG_COLOR_GRAY:   bytes_per_pixel = 1; break;
         case PNG_COLOR_GRAYA:  bytes_per_pixel = 2; break;
-        default:               bytes_per_pixel = 3; break;
+        default:
+            serial_println("png non supporte (palette ou type inconnu)");
+            kfree(context.idat_buffer);
+            context.idat_buffer = NULL;
+            return context;
+    }
+    context.bytes_per_pixel = bytes_per_pixel;
+
+    uint64_t rowbytes64    = (uint64_t)context.width * bytes_per_pixel;
+    uint64_t pixels_size64 = (rowbytes64 + 1) * (uint64_t)context.height;
+    if (context.width == 0 || context.height == 0 || pixels_size64 > PNG_MAX_PIXELS_SIZE) {
+        serial_println("png trop grand ou vide");
+        kfree(context.idat_buffer);
+        context.idat_buffer = NULL;
+        return context;
     }
 
-    uint32_t rowbytes = context.width * bytes_per_pixel;
+    uint32_t rowbytes = (uint32_t)rowbytes64;
     uint32_t stride = rowbytes + 1; // +1 car c'est un filtre byte chaque lignes png commence par un octet qui indique le type de filtre appliqué
-    uint32_t pixels_size = stride * context.height;
+    uint32_t pixels_size = (uint32_t)pixels_size64;
     context.pixels = kmalloc(pixels_size); // buffer qui va recevoir la sortie du DEFLATE compresser
     if (!context.pixels) {
         kfree(context.idat_buffer);

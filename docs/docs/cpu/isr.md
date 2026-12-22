@@ -27,32 +27,41 @@ void isr_init() {
     };
 
     for (int i = 0; i < 32; i++) {
-        idt_set_entry(i, (uint64_t)isr_table[i], 0x08, 0x8e);
+        uint8_t ist = IST_NONE;
+        if (i == 8)            ist = IST_DF;
+        if (i == 2 || i == 18) ist = IST_NMI;
+        idt_set_entry(i, (uint64_t)isr_table[i], KERNEL_CODE_SEGMENT, IDT_GATE_INTERRUPT, ist);
     }
 
-    idt_set_entry(0x2C, (uint64_t)irq12, 0x08, 0x8e);
-    idt_set_entry(32,   (uint64_t)irq0,  0x08, 0x8e);
-    idt_set_entry(33,   (uint64_t)irq1,  0x08, 0x8e);
+    for (int i = 0; i < 16; i++)
+        idt_set_entry(32 + i, (uint64_t)irq_table[i], KERNEL_CODE_SEGMENT, IDT_GATE_INTERRUPT, IST_NONE);
 }
 ```
 
 `isr_table` est un tableau de pointeurs de fonctions vers les 32 stubs déclarés dans [`isr_stubs.asm`](./isr_stubs). La boucle les enregistre dans les entrées 0 à 31 de l'IDT via [`idt_set_entry`](./idt), avec le sélecteur `0x08` (code kernel ring 0 du [GDT](../memory/gdt)) et les flags `0x8E` (Interrupt Gate 64 bits, DPL 0).
 
-Les IRQ matériels sont enregistrés séparément après la boucle. Les IRQ PIC commencent à l'entrée 32 car les 32 premières sont réservées aux exceptions CPU. `irq12` est enregistré à `0x2C` (44) car c'est le vecteur standard du PIC esclave pour l'IRQ 12 (souris).
+Le Double Fault (8) utilise la stack IST1, NMI (2) et Machine Check (18) la stack IST2, les autres gardent la stack courante.
+
+Les 16 IRQ matériels sont enregistrés séparément après la boucle, aux entrées 32 à 47. Les IRQ PIC commencent à l'entrée 32 car les 32 premières sont réservées aux exceptions CPU. L'IRQ 12 (souris) tombe donc à `0x2C` (44), le vecteur standard du PIC esclave.
 
 ### Handler C
 
 ```c
 void isr_handler(interrupt_frame_t* frame) {
+    if (frame->num == 1 || frame->num == 3) {
+        serial_print(frame->num == 3 ? "[ISR] breakpoint at " : "[ISR] debug trap at ");
+        serial_print_hex(frame->rip);
+        serial_print("\n");
+        return;
+    }
     Canvas cv = fb_get_canvas();
     kernel_panic_init(&cv, frame);
-    while(1);
 }
 ```
 
 `isr_handler` reçoit un pointeur vers le sommet de la stack au moment de l'exception, soit la structure `interrupt_frame_t` construite par `isr_common`. Elle contient les registres sauvegardés, le numéro d'exception et l'error code.
 
-Toute exception CPU déclenche actuellement un kernel panic. Le `while(1)` gèle le CPU après l'affichage, ce qui évite un triple fault en sortant d'un handler sans avoir résolu la cause de l'exception.
+Debug (1) et Breakpoint (3) ne sont pas des erreurs : l'adresse est écrite sur le port série et l'exécution reprend normalement. Toute autre exception CPU déclenche un kernel panic. `kernel_panic_init` ne retourne jamais, elle gèle le CPU après l'affichage, ce qui évite un triple fault en sortant d'un handler sans avoir résolu la cause de l'exception.
 
 ### La structure interrupt_frame_t
 
@@ -66,7 +75,7 @@ Toute exception CPU déclenche actuellement un kernel panic. Le `while(1)` gèle
 | rax        |
 | error_code |
 | int_num    |
-| rip        |  ← poussé par le CPU
+| rip        |  <- poussé par le CPU
 | cs         |
 | rflags     |
 | rsp        |

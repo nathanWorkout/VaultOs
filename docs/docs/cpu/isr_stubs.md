@@ -29,7 +29,7 @@ isr8:           ; le CPU pousse déjà un error code
        jmp isr_common
 ```
 
-Les exceptions qui poussent un error code réel sont : 8 (Double Fault), 10, 11, 12, 13 (General Protection Fault), 14 (Page Fault), 17, 21. Toutes les autres poussent `0` en premier.
+Les exceptions qui poussent un error code réel sont : 8 (Double Fault), 10, 11, 12, 13 (General Protection Fault), 14 (Page Fault), 17, 21, 29, 30. Toutes les autres poussent `0` en premier.
 
 ### isr_common
 
@@ -61,8 +61,7 @@ isr_common:
     pop rax
     add rsp, 16
 
-    db 0x48
-    iret
+    iretq
 ```
 
 Tous les stubs convergent vers `isr_common`. Il sauvegarde les 15 registres généraux sur la stack, puis passe `rsp` dans `rdi`, premier argument de la convention d'appel System V. `isr_handler` reçoit donc un pointeur vers le sommet de la stack, qui correspond exactement à la structure `interrupt_frame_t` définie dans [`isr.c`](./isr).
@@ -71,45 +70,26 @@ Tous les stubs convergent vers `isr_common`. Il sauvegarde les 15 registres gén
 
 Au retour, les registres sont restaurés dans l'ordre inverse. `add rsp, 16` saute par-dessus les deux valeurs poussées par le stub (error code et numéro d'exception), elles ont servi, elles ne font pas partie du contexte à restaurer.
 
-#### Le préfixe REX.W sur iret
+#### iretq
 
-```nasm
-db 0x48
-iret
-```
-
-`iret` seul est encodé en 32 bits par NASM même en mode 64 bits, il dépilerait `rip`, `cs` et `rflags` sur 32 bits et corromprait la stack. Le préfixe `0x48` force l'encodage REX.W qui passe l'instruction en 64 bits, équivalent à `iretq`. C'est un contournement d'une limitation de l'assembleur.
+`iret` seul est encodé en 32 bits par NASM même en mode 64 bits, il dépilerait `rip`, `cs` et `rflags` sur 32 bits et corromprait la stack. `iretq` est la version 64 bits.
 
 ### IRQ matériels
 
-Les IRQ suivent la même mécanique de sauvegarde/restauration mais sans error code ni numéro d'exception, ils n'en ont pas besoin car chaque IRQ a son propre stub dédié.
+Les 16 IRQ (0 à 15) suivent la même mécanique que les exceptions. Chaque stub est généré par une macro : il pousse un error code factice et le numéro d'IRQ, puis saute sur `irq_common`.
 
 ```nasm
-irq0:
-    push rax ... push r15
-    call irq0_handler
-    mov al, 0x20
-    out 0x20, al    ; EOI au PIC maître
-    pop r15 ... pop rax
-    db 0x48
-    iret
+%macro IRQ_STUB 1
+irq%1:
+    push 0
+    push %1
+    jmp irq_common
+%endmacro
 ```
 
-La différence avec les exceptions est l'EOI (End Of Interrupt) : après avoir appelé le handler, le stub envoie `0x20` au port `0x20` pour signaler au PIC qu'il peut envoyer de nouveaux IRQ. Sans cet acquittement le PIC reste bloqué et aucune autre interruption matérielle ne peut se déclencher.
+`irq_common` sauvegarde les registres comme `isr_common`, fait `cld`, puis appelle `irq_dispatch` avec le numéro d'IRQ dans `rdi`, avant de restaurer et de finir par `iretq`.
 
-`irq12` (souris) est connecté au PIC esclave — il nécessite un double acquittement : `0xA0` au PIC esclave d'abord, puis `0x20` au PIC maître.
-
-```nasm
-irq12:
-    ...
-    call irq12_handler
-    mov al, 0x20
-    out 0xA0, al    ; EOI PIC esclave
-    out 0x20, al    ; EOI PIC maître
-    ...
-```
-
-`irq1` (clavier) n'envoie pas d'EOI depuis le stub, c'est le handler C dans [`isr.c`](./isr) qui s'en charge après avoir lu la touche.
+L'EOI (End Of Interrupt) n'est plus envoyé depuis les stubs : `irq_dispatch` (dans `irq_handlers.c`) appelle le handler puis envoie l'EOI au bon PIC, à un seul endroit. Sans cet acquittement le PIC reste bloqué et aucune autre interruption matérielle ne peut se déclencher. Pour les IRQ du PIC esclave (8 à 15, dont la souris sur l'IRQ 12), l'EOI est envoyé aux deux PIC. Les IRQ parasites 7 et 15 sont détectées en lisant le registre ISR du PIC, et ignorées.
 
 ## Ce qui est appelé ensuite
 

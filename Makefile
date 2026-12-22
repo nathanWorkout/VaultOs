@@ -2,7 +2,7 @@
 CC  = x86_64-elf-gcc
 AS  = nasm
 LD  = x86_64-elf-ld
-LDFLAGS = -m elf_x86_64 -T linker.ld -nostdlib
+LDFLAGS = -m elf_x86_64 -T linker.ld -nostdlib -z max-page-size=0x1000 -z noexecstack
 
 # Dossiers
 KERNEL  = kernel
@@ -29,6 +29,11 @@ CFLAGS = \
     -mno-sse              \
     -ffreestanding        \
     -fno-stack-protector  \
+    -fno-pie              \
+    -fno-pic              \
+    -fno-asynchronous-unwind-tables \
+    -mgeneral-regs-only   \
+    -MMD -MP              \
     -O0                   \
     -Wall -Wextra         \
     -I kernel             \
@@ -54,7 +59,7 @@ CFLAGS = \
 
 ASFLAGS = -f elf64
 
-# Wallpaper (embarqué via objcopy)
+# Wallpaper
 WALLPAPER     = kernel/Graphic/ui/wallpaper/wallpaper.png
 WALLPAPER_OBJ = $(OBJ)/wallpaper.o
 
@@ -85,7 +90,6 @@ ASM_SRCS = \
     $(wildcard $(KERNEL)/idt/*.asm)   \
     $(wildcard $(KERNEL)/proc/*.asm)
 
-# Objets : on garde l'arborescence de kernel/ dans boot/obj/
 C_OBJS   = $(patsubst $(KERNEL)/%.c,   $(OBJ)/%.o, $(C_SRCS))
 ASM_OBJS = $(patsubst $(KERNEL)/%.asm, $(OBJ)/%.o, $(ASM_SRCS))
 ENTRY_OBJ = $(OBJ)/entry.o
@@ -104,18 +108,20 @@ $(OBJ)/%.o: $(KERNEL)/%.c
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS) -c $< -o $@
 
+-include $(C_OBJS:.o=.d)
+
 $(OBJ)/%.o: $(KERNEL)/%.asm
 	@mkdir -p $(@D)
 	$(AS) $(ASFLAGS) $< -o $@
 
 $(WALLPAPER_OBJ): $(WALLPAPER)
 	@mkdir -p $(@D)
-	objcopy -O elf64-x86-64 -B i386 -I binary $< $@
+	objcopy -O elf64-x86-64 -B i386 -I binary --rename-section .data=.rodata,alloc,load,readonly,data,contents $< $@
 
 # ------------------------------------------------------------
-#  Images disque (boot/img/boot.img)
+#  Images disque
 # ------------------------------------------------------------
-img: img-uefi img-bios
+img: img-dual
 
 img-uefi: $(KERNEL_ELF)
 	@mkdir -p $(IMG_DIR)
@@ -162,10 +168,6 @@ img-dual: $(KERNEL_ELF)
 	limine enroll-config $(IMG) $(shell b2sum limine.conf | awk '{print $$1}' | tr -d '\n')
 	@echo "[OK] Image dual BIOS+UEFI générée -> $(IMG)"
 
-# ------------------------------------------------------------
-#  ISO (boot/iso/VaultOS.iso) - BIOS + UEFI
-#  Nécessite : xorriso, limine
-# ------------------------------------------------------------
 iso: $(ISO)
 
 $(ISO): $(KERNEL_ELF) limine.conf
@@ -176,10 +178,10 @@ $(ISO): $(KERNEL_ELF) limine.conf
 	cp $(LIMINE)/limine-bios.sys        $(ISO_ROOT)/boot/
 	cp $(LIMINE)/limine-bios-cd.bin     $(ISO_ROOT)/boot/
 	cp $(LIMINE)/BOOTX64.EFI            $(ISO_ROOT)/EFI/BOOT/
-	@# les fichiers du store Nix sont en lecture seule : on les rend modifiables
+	@
 	chmod -R u+w $(ISO_ROOT)
 	limine enroll-config $(ISO_ROOT)/EFI/BOOT/BOOTX64.EFI $(shell b2sum limine.conf | awk '{print $$1}' | tr -d '\n')
-	@# image FAT El Torito pour le boot UEFI (limine-uefi-cd.bin n'existe plus dans les Limine récents)
+	@
 	dd if=/dev/zero of=$(ISO_ROOT)/boot/efiboot.img bs=1M count=8
 	mformat -i $(ISO_ROOT)/boot/efiboot.img ::
 	mmd -i $(ISO_ROOT)/boot/efiboot.img ::/EFI
@@ -199,13 +201,17 @@ $(ISO): $(KERNEL_ELF) limine.conf
 #  Exécution / outils
 # ------------------------------------------------------------
 usb: img-dual
-	@echo "[!] Écriture de $(IMG) sur /dev/sda dans 3s... (Ctrl+C pour annuler)"
-	@sleep 3
-	sudo dd if=$(IMG) of=/dev/sda bs=4M status=progress
+	@if [ -z "$(DEV)" ]; then echo "[!] Utilisation : make usb DEV=/dev/sdX"; exit 1; fi
+	@if [ ! -b "$(DEV)" ]; then echo "[!] $(DEV) n'est pas un périphérique bloc"; exit 1; fi
+	@lsblk -o NAME,SIZE,MODEL,TRAN,MOUNTPOINTS $(DEV)
+	@printf "[!] Tout le contenu de $(DEV) va être effacé. Tape le nom du périphérique pour confirmer : "; \
+	read answer; \
+	if [ "$$answer" != "$(DEV)" ]; then echo "[!] Annulé"; exit 1; fi
+	sudo dd if=$(IMG) of=$(DEV) bs=4M status=progress conv=fsync
 	sync
 	@echo "[OK] Clé USB prête"
 
-OVMF_CODE ?= /usr/share/edk2/x64/OVMF_CODE.4m.fd
+OVMF_CODE ?= /usr/share/edk2/ovmf/OVMF_CODE.fd
 OVMF_VARS ?= OVMF_VARS.fd
 
 run: img-dual
@@ -238,6 +244,7 @@ debug: img-dual
 	    -drive format=raw,file=$(IMG),index=0,media=disk \
 	    -serial stdio \
 	    -m 128M \
+	    -no-reboot -d int,cpu_reset -D qemu.log \
 	    -s -S -display gtk
 
 clean:

@@ -3,26 +3,26 @@
 #include <stdint.h>
 
 
-void pic_init() {
+void pic_init(void) {
     // | to combine two flags
     outb(PIC1_COMMAND, ICW1_INIT | ICW1_ICW4);    // initialize master PIC
     outb(PIC2_COMMAND, ICW1_INIT | ICW1_ICW4);    // initialize slave PIC
-    outb(0xA0, 0x00); // delay so the CPU can process
+    io_wait();
 
     // Remapping IRQs
     outb(PIC1_DATA, PIC1_OFFSET);
     outb(PIC2_DATA, PIC2_OFFSET);
-    outb(0x80, 0x00);
+    io_wait();
 
     // Cascade mode
     outb(PIC1_DATA, ICW3_1);
     outb(PIC2_DATA, ICW3_2);
-    outb(0x80, 0x00);
+    io_wait();
 
     // 8086 mode
     outb(PIC1_DATA, ICW4_8086);
     outb(PIC2_DATA, ICW4_8086);
-    outb(0x80, 0x00);
+    io_wait();
 
     // mask all IRQs
     outb(PIC1_DATA, IRQ);
@@ -65,4 +65,10 @@ void pic_clear_mask(uint8_t irq) {
 	value = active & ~(1 << (irq - 8));
 	outb(PIC2_DATA, value);
     }
+}
+
+uint16_t pic_get_isr(void) {
+    outb(PIC1_COMMAND, 0x0B);
+    outb(PIC2_COMMAND, 0x0B);
+    return ((uint16_t)inb(PIC2_COMMAND) << 8) | inb(PIC1_COMMAND);
 }

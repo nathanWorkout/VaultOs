@@ -2,6 +2,8 @@
 #define MATH_SQRT
 
 
-uint64_t sqrt(int64_t x);
+#include <stdint.h>
+
+int64_t isqrt_milli(int64_t x);
 
 #endif

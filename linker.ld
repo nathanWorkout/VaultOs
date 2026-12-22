@@ -1,11 +1,9 @@
 ENTRY(_start)
 KERNEL_VIRT_BASE = 0xFFFFFFFF80000000;
-KERNEL_PHYS_BASE = 0x00100000;
 SECTIONS
 {
-    . = KERNEL_VIRT_BASE + KERNEL_PHYS_BASE;
+    . = KERNEL_VIRT_BASE;
     kernel_virt_start = .;
-    kernel_phys_start = . - KERNEL_VIRT_BASE;
 
     _text_start = .;
     .text ALIGN(4096) :
@@ -30,6 +28,9 @@ SECTIONS
     {
         *(.data)
         *(.data.*)
+        KEEP(*(.requests_start_marker))
+        KEEP(*(.requests))
+        KEEP(*(.requests_end_marker))
     }
     . = ALIGN(4096);
     _data_end = .;
@@ -37,6 +38,12 @@ SECTIONS
     .tss ALIGN(4096) :
     {
         *(.tss)
+        . = ALIGN(4096);
+    }
+
+    .gdt ALIGN(4096) :
+    {
+        *(.gdt)
         . = ALIGN(4096);
     }
 
@@ -51,5 +58,12 @@ SECTIONS
     _bss_end = .;
 
     kernel_virt_end = .;
-    kernel_phys_end = . - KERNEL_VIRT_BASE;
+
+    /DISCARD/ :
+    {
+        *(.eh_frame)
+        *(.eh_frame_hdr)
+        *(.comment)
+        *(.note .note.*)
+    }
 }

@@ -5,41 +5,65 @@
 #include "../../serial/com1.h"
 #include <stdint.h>
 
-static MouseState state;
+static volatile MouseState state;
 static uint8_t packet[3];
-static uint8_t packet_idx = 0;
+static volatile uint8_t packet_idx = 0;
+static int mouse_ready = 0;
 
-// we wait for the input buffer to be empty (at 0)
-static void ps2_wait_write() {
-    while (inb(PS2_STATUS) & 0x02);
+#define PS2_TIMEOUT 1000000
+
+static int ps2_wait_write(void) {
+    for (int i = 0; i < PS2_TIMEOUT; i++)
+        if (!(inb(PS2_STATUS) & 0x02)) return 0;
+    return -1;
 }
 
-// as long as the buffer is filled (to 1) we can read the data
-static void ps2_wait_read() {
-    while (!(inb(PS2_STATUS) & 0x01));
+static int ps2_wait_read(void) {
+    for (int i = 0; i < PS2_TIMEOUT; i++)
+        if (inb(PS2_STATUS) & 0x01) return 0;
+    return -1;
 }
 
-
-static void ps2_send_cmd(uint8_t cmd) {
-    ps2_wait_write();
+static int ps2_send_cmd(uint8_t cmd) {
+    if (ps2_wait_write() != 0) return -1;
     outb(PS2_CMD, cmd);
+    return 0;
 }
 
-static void ps2_send_data(uint8_t data) {
-    ps2_wait_write();
+static int ps2_send_data(uint8_t data) {
+    if (ps2_wait_write() != 0) return -1;
     outb(PS2_DATA, data);
+    return 0;
 }
 
-static uint8_t ps2_read() {
-    ps2_wait_read();
-    return inb(PS2_DATA);
+static int ps2_read(uint8_t *out) {
+    if (ps2_wait_read() != 0) return -1;
+    *out = inb(PS2_DATA);
+    return 0;
 }
 
-static void ps2_flush() {
+static void ps2_flush(void) {
     int timeout = 1000;
     while ((inb(PS2_STATUS) & 0x01) && timeout--) {
         inb(PS2_DATA);
     }
+}
+
+static int mouse_cmd(uint8_t cmd) {
+    uint8_t ack;
+    if (ps2_send_cmd(0xD4) != 0) return -1;
+    if (ps2_send_data(cmd) != 0) return -1;
+    if (ps2_read(&ack) != 0) return -1;
+    return ack == 0xFA ? 0 : -1;
+}
+
+static void mouse_fail(const char *step) {
+    serial_print("[MOUSE] disabled, no answer at step: ");
+    serial_print(step);
+    serial_print("\n");
+    ps2_send_cmd(0xAE);
+    ps2_flush();
+    __asm__ volatile ("sti");
 }
 
 void mouse_init(void) {
@@ -57,43 +81,54 @@ void mouse_init(void) {
 
     __asm__ volatile ("cli");
 
-    ps2_send_cmd(0xAD); // désactive le clavier pendant la config
+    if (ps2_send_cmd(0xAD) != 0) { mouse_fail("disable keyboard"); return; }
     ps2_flush();
 
-    ps2_send_cmd(0xA8); // active le port souris
+    if (ps2_send_cmd(0xA8) != 0) { mouse_fail("enable aux port"); return; }
 
-    ps2_send_cmd(0x20);
-    uint8_t config = ps2_read();
-    serial_print("[MOUSE] config byte : 0x");
-    serial_print_hex(config);                      
+    uint8_t config;
+    if (ps2_send_cmd(0x20) != 0 || ps2_read(&config) != 0) { mouse_fail("read config"); return; }
+    serial_print("[MOUSE] config byte : ");
+    serial_print_hex(config);
     serial_print("\n");
 
-    config |= 0x02; // IRQ12 on
-    config &= ~0x20; // horloge souris on
-    ps2_send_cmd(0x60);
-    ps2_send_data(config);
+    config |= 0x02;
+    config &= ~0x20;
+    if (ps2_send_cmd(0x60) != 0 || ps2_send_data(config) != 0) { mouse_fail("write config"); return; }
 
-    ps2_send_cmd(0xD4);
-    ps2_send_data(0xF4);
-    uint8_t ack = ps2_read();
+    if (mouse_cmd(0xFF) != 0) { mouse_fail("reset"); return; }
+    uint8_t byte;
+    if (ps2_read(&byte) != 0 || byte != 0xAA) { mouse_fail("self test"); return; }
+    ps2_read(&byte);
 
-    ps2_send_cmd(0xAE);                 // réactive le clavier
+    if (mouse_cmd(0xF6) != 0) { mouse_fail("set defaults"); return; }
+    if (mouse_cmd(0xF4) != 0) { mouse_fail("enable reporting"); return; }
+
+    ps2_send_cmd(0xAE);
     ps2_flush();
 
-    pic_clear_mask(2);       
+    mouse_ready = 1;
+    pic_clear_mask(2);
     pic_clear_mask(12);
 
     __asm__ volatile ("sti");
     serial_println("[MOUSE] init done");
 }
 
-void mouse_irq_handler() {
+void mouse_irq_handler(void) {
     while ((inb(PS2_STATUS) & 0x21) == 0x21) {
-        packet[packet_idx++] = inb(PS2_DATA);
+        uint8_t byte = inb(PS2_DATA);
+        if (!mouse_ready) continue;
+
+        if (packet_idx == 0 && !(byte & 0x08))
+            continue;
+
+        packet[packet_idx++] = byte;
         if (packet_idx < 3) continue;
         packet_idx = 0;
 
-        if (!(packet[0] & 0x08)) continue;
+        if (packet[0] & 0xC0)
+            continue;
 
         state.left   = packet[0] & 1;
         state.right  = (packet[0] >> 1) & 1;
@@ -102,16 +137,19 @@ void mouse_irq_handler() {
         int32_t dx = (int32_t)packet[1] - ((packet[0] & 0x10) ? 256 : 0);
         int32_t dy = (int32_t)packet[2] - ((packet[0] & 0x20) ? 256 : 0);
 
-        state.x += dx;
-        state.y -= dy;
+        int32_t x = state.x + dx;
+        int32_t y = state.y - dy;
 
-        if (state.x < state.x_min) state.x = state.x_min;
-        if (state.x > state.x_max) state.x = state.x_max;
-        if (state.y < state.y_min) state.y = state.y_min;
-        if (state.y > state.y_max) state.y = state.y_max;
+        if (x < state.x_min) x = state.x_min;
+        if (x > state.x_max) x = state.x_max;
+        if (y < state.y_min) y = state.y_min;
+        if (y > state.y_max) y = state.y_max;
+
+        state.x = x;
+        state.y = y;
     }
 }
 
-MouseState *mouse_get_state() {
+volatile MouseState *mouse_get_state(void) {
     return &state;
 }
